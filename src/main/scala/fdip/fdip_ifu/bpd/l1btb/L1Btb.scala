@@ -76,7 +76,6 @@ with L1BTBHelper{
 	// until its corresponding valid bit has been set by an entry write.
 	val entryValid = RegInit(VecInit(Seq.fill(nWays)(VecInit(Seq.fill(nSets)(false.B)))))
 	val replacer = Module(new L1BtbReplacer)
-	val entryWriteBypass = RegInit(0.U.asTypeOf(new BTBEntryWriteBypass(offsetSz, tagSz)))
 	when (doing_reset) {
 		for (w <- 0 until nWays) {
 			entryValid(w)(reset_idx) := false.B
@@ -141,12 +140,8 @@ with L1BTBHelper{
 
 
 
-	/* 
-	t0: request stage
-	t1: read stage
-	t2: update stage
-	but for now btb is dual ported, so there is no need for t1 stage, t0 and t2 are enough
-	 */
+	// t0 captures the FTQ prediction metadata and replacement state; t1 updates
+	// the selected ways. Training does not read the BTB or counter SRAMs.
 	val t0_valid = io.train.valid && !doing_reset
 	val t0_pc    = io.train.bits.startPc
 	val t0_idx  = fetchIdx(t0_pc)
@@ -156,44 +151,33 @@ with L1BTBHelper{
 	val t1_tag = RegNext(t0_tag)
 	val t1_idx = RegNext(t0_idx)
 	val t1_cfi = RegNext(t0_cfi)
-	val t1_valid = RegNext(t0_valid)
+	val t1_valid = RegNext(t0_valid, false.B)
 	val t1_pc = RegNext(t0_pc)
+	val t1_meta = RegNext(io.train.bits.btbMeta)
 	val t1_instOffset = t1_pc(log2Ceil(fetchBytes)-1, 1)
-	// Read the current training block from the BTB SRAMs. FTQ metadata is a
-	// prediction snapshot and can name a way that has since been replaced, so
-	// replacement and counter training use the current tag/position instead.
-	val t1_req_entries = VecInit(btb.map(_.read(t0_idx, t0_valid)))
-	val t1_req_counters = VecInit(counters.map(_.read(t0_idx, t0_valid)))
-	val t1_req_valid = RegNext(VecInit(entryValid.map(way => way(t0_idx(log2Ceil(nSets)-1, 0)))))
-	val t1_entry_bypass_hit = VecInit((0 until nWays).map { w =>
-		entryWriteBypass.valid &&
-			entryWriteBypass.idx === t1_idx(log2Ceil(nSets)-1, 0) &&
-			entryWriteBypass.way === w.U
-	})
-	val t1_current_entries = VecInit((0 until nWays).map { w =>
-		Mux(t1_entry_bypass_hit(w), entryWriteBypass.entry, t1_req_entries(w))
-	})
-	val t1_current_valid = VecInit((0 until nWays).map { w =>
-		Mux(t1_entry_bypass_hit(w), true.B, t1_req_valid(w))
-	})
+	// The metadata vector index identifies the predicted way. Its hit bit
+	// already records the prediction-time tag comparison for this fetch block.
 	val t1_blockHits = VecInit((0 until nWays).map { w =>
-		t1_current_valid(w) && t1_current_entries(w).tag === t1_tag(tagSz-1, 0)
+		t1_meta(w).valid && t1_meta(w).bits.hit
 	})
 	val t1_cfiHits = VecInit((0 until nWays).map { w =>
-		t1_blockHits(w) && t1_current_entries(w).position >= t1_instOffset &&
-			t1_current_entries(w).position === t1_cfi.position && t1_cfi.valid
+		t1_blockHits(w) && t1_meta(w).bits.position >= t1_instOffset &&
+			t1_meta(w).bits.position === t1_cfi.position && t1_cfi.valid
 	})
 	val t1_cfiHit = t1_cfiHits.asUInt.orR
 	val t1_priorHits = VecInit((0 until nWays).map { w =>
 		// Entries before this request's start PC were not executed.
-		t1_blockHits(w) && t1_current_entries(w).position >= t1_instOffset &&
-			(!t0_cfi.valid || t1_current_entries(w).position < t1_cfi.position)
+		t1_blockHits(w) && t1_meta(w).bits.position >= t1_instOffset &&
+			(!t1_cfi.valid || t1_meta(w).bits.position < t1_cfi.position)
 	})
-	val t1_cfiHitEntry = Mux1H(t1_cfiHits, t1_current_entries)
+	val t1_cfiHitMeta = Mux1H(t1_cfiHits, t1_meta.map(_.bits))
 
-	val t1_invalidMask = VecInit(t1_current_valid.map(valid => !valid)).asUInt
+	// A metadata miss is not an empty physical way. Keep invalid-way priority
+	// on the resettable validity registers, including the preceding t1 write.
+	val t1_invalidMask = VecInit(entryValid.map(way =>
+		!way(t1_idx(log2Ceil(nSets)-1, 0)))).asUInt
 	val t1_protectedMask = VecInit((0 until nWays).map { w =>
-		t1_blockHits(w) && t1_current_entries(w).position < t1_cfi.position && t1_cfi.valid
+		t1_blockHits(w) && t1_meta(w).bits.position < t1_cfi.position && t1_cfi.valid
 	}).asUInt
 	val t1_eligibleMask = (~t1_protectedMask)(nWays - 1, 0)
 	val t1_allWaysMask = ((BigInt(1) << nWays) - 1).U(nWays.W)
@@ -214,8 +198,8 @@ with L1BTBHelper{
 			Mux(ctr === 0.U, 0.U, ctr - 1.U))
 	}
 
-	// The replacer performs invalid-way priority followed by masked LRU. The
-	// mask is formed from current SRAM contents, rather than stale FTQ metadata.
+	// The replacer performs invalid-way priority followed by LRU, protecting
+	// earlier branches identified by the prediction metadata when the set is full.
 	val replacementWay = replacer.io.t1Victim
 	val replacementMask = UIntToOH(replacementWay, nWays)
 
@@ -229,7 +213,7 @@ with L1BTBHelper{
 	val t1_trainCfi = t1_valid && t1_cfi.valid
 	//TODO: add indirect branch update logic
 	val t1_needUpdateEntry = t1_valid && t1_cfi.valid && t1_cfi.position >= t1_instOffset &&
-		t1_cfi.mispredict && (!t1_cfiHit || t1_cfiHitEntry.attribute =/= t1_cfi.attribute || t1_cfi.attribute.needIttage)
+		t1_cfi.mispredict && (!t1_cfiHit || t1_cfiHitMeta.attribute =/= t1_cfi.attribute || t1_cfi.attribute.needIttage)
 	val t1_updateEntryWay = Mux(!t1_cfiHit, replacementWay, PriorityEncoder(t1_cfiHits))
 
 	val t1_needUpdateCtr = WireInit(VecInit(Seq.tabulate(nWays)(_ => false.B)))
@@ -252,14 +236,14 @@ with L1BTBHelper{
 		val bypassHits = VecInit(ctrWriteBypass.map { entry =>
 			entry.valid(w) && entry.idx === t1_idx(log2Ceil(nSets)-1, 0) &&
 				entry.tag === t1_tag(tagSz-1, 0) &&
-				entry.position(w) === t1_current_entries(w).position
+				entry.position(w) === t1_meta(w).bits.position
 		})
 		val bypassCtr = Mux1H(PriorityEncoderOH(bypassHits.asUInt), ctrWriteBypass.map(_.ctr(w)))
-		Mux(bypassHits.asUInt.orR, bypassCtr, t1_req_counters(w))
+		Mux(bypassHits.asUInt.orR, bypassCtr, t1_meta(w).bits.ctr)
 	})
 	dontTouch(t1_updateCtr)
 	for (w <- 0 until nWays) {
-		t1_needUpdateCtr(w) := t1_valid && (t1_cfiHits(w) || t1_priorHits(w)) && t1_current_entries(w).attribute.isConditional ||
+		t1_needUpdateCtr(w) := t1_valid && (t1_cfiHits(w) || t1_priorHits(w)) && t1_meta(w).bits.attribute.isConditional ||
 			t1_needUpdateEntry && t1_updateEntryWay === w.U
 	    t1_updateCtr(w) := MuxCase(0.U,
 			Seq(
@@ -294,17 +278,6 @@ with L1BTBHelper{
 		trainTrace.log(trainTraceRecord, t1_valid && t1_cfi.valid, s"train-w${w}")(clock, reset)
 	}
 
-	// One entry write is possible per training event. Keep a one-cycle payload
-	// bypass so a same-set allocation is visible to the next training read even
-	// when the SRAM read-during-write mode is read-first.
-	entryWriteBypass.valid := false.B
-	when (t1_entryWrite.asUInt.orR) {
-		entryWriteBypass.valid := true.B
-		entryWriteBypass.idx := t1_idx(log2Ceil(nSets)-1, 0)
-		entryWriteBypass.way := t1_updateEntryWay
-		entryWriteBypass.entry := t1_newEntry
-	}
-
 	when (t1_needUpdateCtr.asUInt.orR) {
 		for (entry <- 1 until params.writeBypassEntries) {
 			ctrWriteBypass(entry) := ctrWriteBypass(entry - 1)
@@ -313,7 +286,7 @@ with L1BTBHelper{
 		ctrWriteBypass(0).idx := t1_idx(log2Ceil(nSets)-1, 0)
 		ctrWriteBypass(0).tag := t1_tag(tagSz-1, 0)
 		ctrWriteBypass(0).position := VecInit((0 until nWays).map { w =>
-			Mux(t1_entryWrite(w), t1_cfi.position, t1_current_entries(w).position)
+			Mux(t1_entryWrite(w), t1_cfi.position, t1_meta(w).bits.position)
 		})
 		ctrWriteBypass(0).ctr := t1_updateCtr
 	}
