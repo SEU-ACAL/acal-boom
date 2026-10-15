@@ -486,14 +486,8 @@ class FDIPFetchTargetQueue(implicit p: Parameters) extends BoomModule
           Mux(io.fromBackend.brupdate.b2.cfi_type === CFI_JALR,
             BranchAttribute.BranchType.Indirect,
             BranchAttribute.BranchType.None)))
-      bpd_redirect_entry.attribute.rasAction := Mux(
-        io.fromBackend.brupdate.b2.is_call && io.fromBackend.brupdate.b2.is_ret,
-        BranchAttribute.RasAction.PopAndPush,
-        Mux(io.fromBackend.brupdate.b2.is_call,
-          BranchAttribute.RasAction.Push,
-          Mux(io.fromBackend.brupdate.b2.is_ret,
-            BranchAttribute.RasAction.Pop,
-            BranchAttribute.RasAction.None)))
+      bpd_redirect_entry.attribute.rasAction := BranchAttribute.RasAction(
+        io.fromBackend.brupdate.b2.is_ret, io.fromBackend.brupdate.b2.is_call)
     }.otherwise{
       /* 
       此时由于前端PFC，可能存储的为jal指令，但实际上，这个指令被前面的redirect打断，此时不能更新这个信息

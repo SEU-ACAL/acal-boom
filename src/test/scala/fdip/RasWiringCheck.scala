@@ -9,7 +9,7 @@ import freechips.rocketchip.tile.{TileKey, TileVisibilityNodeKey}
 import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tilelink._
 import boom.fdip.common.{BoomCoreParams, BoomTileParams}
-import boom.fdip.ifu.{FDIPFetchTargetQueue, FtqParameters, IFUtoFTQ, FTQToBPUIO}
+import boom.fdip.ifu.{BranchAttribute, FDIPFetchTargetQueue, FtqParameters, IFUtoFTQ, FTQToBPUIO}
 import boom.fdip.ifu.bpd.{BoomBpdParams, BranchPredictor, BPUToFTQIO}
 
 /** Run with: sbt 'boom/Test/runMain boom.fdip.ifu.bpd.ras.RasWiringCheck'. */
@@ -65,6 +65,51 @@ object RasWiringCheck {
     m.tosw.flag.poke(s.toswFlag); m.tosw.value.poke(s.tosw)
     m.nos.flag.poke(s.nosFlag); m.nos.value.poke(s.nos)
     m.topRetAddr.poke(s.top)
+  }
+
+  private class DecodeHarness extends Module {
+    val io = IO(new Bundle {
+      val inst = Input(UInt(32.W))
+      val expandedInst = Input(UInt(32.W))
+      val action = Output(UInt(2.W))
+      val isCall = Output(Bool())
+      val isRet = Output(Bool())
+    })
+    io.action := BranchAttribute.decode(io.inst).rasAction
+    val predecode = Module(new boom.fdip.exu.BranchDecode)
+    predecode.io.inst := io.expandedInst
+    predecode.io.pc := 0.U
+    io.isCall := predecode.io.out.is_call
+    io.isRet := predecode.io.out.is_ret
+  }
+
+  private def checkDecode(): Unit = simulate(new DecodeHarness) { d =>
+    def link(r: Int): Boolean = r == 1 || r == 5
+    def jalr(rd: Int, rs: Int): Int = (rs << 15) | (rd << 7) | 0x67
+    def check(inst: Int, expanded: Int, action: Int): Unit = {
+      d.io.inst.poke(inst); d.io.expandedInst.poke(expanded)
+      d.io.action.expect(action)
+      d.io.isCall.expect((action == 2).B)
+      d.io.isRet.expect((action == 1).B)
+    }
+    d.io.inst.poke(0x13); d.io.expandedInst.poke(0x13)
+    d.reset.poke(true); d.clock.step(2); d.reset.poke(false)
+    for (rd <- 0 until 32; rs <- 0 until 32) {
+      val action = if (link(rd)) 2 else if (link(rs)) 1 else 0
+      check(jalr(rd, rs), jalr(rd, rs), action)
+    }
+    for (rd <- 0 until 32) {
+      val inst = (rd << 7) | 0x6f
+      check(inst, inst, if (link(rd)) 2 else 0)
+    }
+    for (rs <- 1 until 32) {
+      check(0x8002 | (rs << 7), jalr(0, rs), if (link(rs)) 1 else 0) // C.JR
+      check(0x9002 | (rs << 7), jalr(1, rs), 2) // C.JALR, including rs=x5
+    }
+    check(0x9002, 0x00100073, 0) // C.EBREAK
+    check(0xa001, 0x6f, 0) // C.J
+    check(0x2081, 0x0000809b, 0) // RV64 C.ADDIW x1, not a call
+    println("RAS decode: all JALR register pairs, JAL, C.JR/C.JALR and non-CFI checks passed")
   }
 
   private def checkStack(): Unit = simulate(new BoomRAS) { d =>
@@ -138,12 +183,23 @@ object RasWiringCheck {
     resetStack()
     val a = predict(2, 0x1000); commit(a, 2, 0x1000)
     val b = predict(2, 0x2000); commit(b, 2, 0x2000)
-    d.io.topRetAddr.expect(BigInt(0x2004)) // target before PopAndPush
-    val coroutine = predict(3, 0x3000)
+    d.io.topRetAddr.expect(BigInt(0x2004))
+    // A third call must preserve the second call's return address.
+    val c = predict(2, 0x3000)
     d.io.topRetAddr.expect(BigInt(0x3004))
-    commit(coroutine, 3, 0x3000)
-    predict(1, 0)
+    commit(c, 2, 0x3000)
+    val retC = predict(1, 0); commit(retC, 1, 0)
+    d.io.topRetAddr.expect(BigInt(0x2004))
+    val retB = predict(1, 0); commit(retB, 1, 0)
     d.io.topRetAddr.expect(BigInt(0x1004))
+
+    // Reserved action 3 cannot trigger either stack operation, including
+    // through redirect and retirement inputs.
+    val unchanged = predict(3, 0x4000)
+    assert(readMeta(d.io.meta) == unchanged)
+    commit(unchanged, 3, 0x4000)
+    redirect(unchanged, 3, 0x4000)
+    assert(readMeta(d.io.meta) == unchanged)
 
     resetStack()
     // Exercise pointer wrap while commit keeps the speculative queue short.
@@ -164,7 +220,7 @@ object RasWiringCheck {
     d.io.specNearOverflow.expect(false.B)
     predict(2, 0x5000)
     d.io.topRetAddr.expect(BigInt(0x5004))
-    println("RAS prediction/recovery/commit/PopAndPush/wrap/overflow checks passed")
+    println("RAS push/pop/recovery/commit/reserved-action/wrap/overflow checks passed")
   }
 
   class FtqHarness extends Module {
@@ -179,6 +235,7 @@ object RasWiringCheck {
           val b2 = Input(new Bundle {
             val mispredict = Bool()
             val taken = Bool()
+            val is_call = Bool()
             val is_ret = Bool()
             val cfi_type = UInt(2.W)
           })
@@ -198,6 +255,7 @@ object RasWiringCheck {
     ftq.io.fromBackend.deq := io.fromBackend.deq
     ftq.io.fromBackend.brupdate.b2.mispredict := io.fromBackend.brupdate.b2.mispredict
     ftq.io.fromBackend.brupdate.b2.taken := io.fromBackend.brupdate.b2.taken
+    ftq.io.fromBackend.brupdate.b2.is_call := io.fromBackend.brupdate.b2.is_call
     ftq.io.fromBackend.brupdate.b2.is_ret := io.fromBackend.brupdate.b2.is_ret
     ftq.io.fromBackend.brupdate.b2.cfi_type := io.fromBackend.brupdate.b2.cfi_type
     ftq.io.toBackend.get_ftq_pc.foreach(_.ftq_idx := 0.U)
@@ -254,6 +312,20 @@ object RasWiringCheck {
     d.io.fromBackend.brupdate.b2.mispredict.poke(false)
     d.clock.step()
 
+    // Call priority also normalizes overlapping backend classification flags.
+    d.io.fromBackend.redirect_val.poke(true)
+    d.io.fromBackend.brupdate.b2.mispredict.poke(true)
+    d.io.fromBackend.brupdate.b2.is_call.poke(true)
+    d.io.fromBackend.brupdate.b2.is_ret.poke(true)
+    d.clock.step()
+    d.io.toBPU.ras_updateInfo.valid.expect(true.B)
+    d.io.toBPU.ras_updateInfo.bits.attribute.rasAction.expect(BigInt(2))
+    d.io.fromBackend.redirect_val.poke(false)
+    d.io.fromBackend.brupdate.b2.mispredict.poke(false)
+    d.io.fromBackend.brupdate.b2.is_call.poke(false)
+    d.io.fromBackend.brupdate.b2.is_ret.poke(false)
+    d.clock.step()
+
     // An entry without a CFI still sends reclamation metadata at retirement.
     d.io.fromIfu.predecode_infos.valid.poke(true)
     d.io.fromIfu.predecode_infos.bits.br_infos.cfiPosition.valid.poke(false)
@@ -290,15 +362,24 @@ object RasWiringCheck {
   }
 
   def main(args: Array[String]): Unit = {
+    checkDecode()
     checkStack()
     checkFtq()
+    val integrationCore = BoomCoreParams(fetchWidth = 4)
     val defaultParameters = p.alterPartial {
-      case TileKey => BoomTileParams(core = BoomCoreParams(fetchWidth = 4))
+      case TileKey => BoomTileParams(core = integrationCore.copy(
+        globalHistoryLength = integrationCore.bpd.tage.tableInfo.map(_._2).max))
     }
     val rtl = ChiselStage.emitSystemVerilog(new IntegrationHarness()(defaultParameters))
     val out = java.nio.file.Files.createTempDirectory("fdip-ras-wiring-rtl")
     val rtlPath = out.resolve("IntegrationHarness.sv")
     java.nio.file.Files.write(rtlPath, rtl.getBytes(java.nio.charset.StandardCharsets.UTF_8))
     println(s"BPU + FTQ + RAS integration RTL elaboration passed: $rtlPath")
+    // Keep redirect/commit inputs live in a separate artifact; the integration
+    // harness ties backend inputs off and can optimize recovery logic away.
+    val rasRtl = ChiselStage.emitSystemVerilog(new BoomRAS()(defaultParameters))
+    val rasPath = out.resolve("BoomRAS.sv")
+    java.nio.file.Files.write(rasPath, rasRtl.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    println(s"RAS RTL with prediction/recovery/commit inputs passed: $rasPath")
   }
 }

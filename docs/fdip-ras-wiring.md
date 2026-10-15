@@ -6,7 +6,11 @@ redirect, and FTQ retirement into stack operations.
 ## Prediction and checkpoints
 
 RAS speculation occurs in S2, the final prediction stage. An accepted, taken
-CFI uses `attribute.hasPush` and `attribute.hasPop`, including `PopAndPush`.
+CFI uses mutually exclusive `attribute.hasPush` and `attribute.hasPop`.
+Only None, Push and Pop are supported. JAL/JALR with rd=x1/x5 pushes;
+JALR with rs1=x1/x5 pops only when rd is not a link register. In particular,
+JALR between x1 and x5 is treated as a push. Predecode, backend resolution,
+FTQ recovery and retirement use the same call-priority policy.
 S1 replay does not update the stack. S2 correction discards younger S1 work;
 the S2 packet still applies its own operation once.
 
@@ -34,9 +38,11 @@ tosw)` with the same one-cycle RAM-read timing as its commit valid. Entries
 without CFIs still deliver queue reclamation information. Backend/IFU redirect
 and a new FTQ retirement read share a port, so redirect pauses that read.
 
-The committed stack and speculative stack apply pop before push for
-`PopAndPush`. The speculative queue uses register writes; the following
-cycle sees those entries directly. Invalid predecessor pointers are normalized
+The committed stack and speculative stack select either push or pop. Push
+reads the current/restored top directly, independently of the pop calculation.
+The two-bit action field retains None=0, Pop=1 and Push=2; reserved value 3
+does not request either action. The speculative queue uses register writes;
+the following cycle sees those entries directly. Invalid predecessor pointers are normalized
 outside the live interval so that repeated ring wraps cannot revive an old
 link. Commit advances `bos` to reclaim speculative entries.
 
@@ -54,11 +60,13 @@ sbt 'boom/Test/runMain boom.fdip.ifu.bpd.ras.RasWiringCheck'
 ```
 
 The executable checks call/return state retention, non-RAS redirect recovery,
-redirect priority, taken gating, recursive calls, PopAndPush, repeated pointer
-wrap, overflow freezing and reclamation, FTQ checkpoint round trips, resolved
+redirect priority, taken gating, recursive calls, nested push/pop, reserved
+action rejection, all JALR register pairs, compressed call/return decode,
+repeated pointer wrap, overflow freezing and reclamation, FTQ checkpoint round trips, resolved
 backend actions, and retirement without a CFI. It also generates SystemVerilog
 for a BPU + FTQ + RAS harness with the default 16-entry committed stack and
-32-entry speculative queue, and prints the generated artifact path.
+32-entry speculative queue, and prints the generated artifact path. A separate
+`BoomRAS.sv` keeps prediction, recovery and commit inputs live for RTL inspection.
 
 These are module simulations and integration RTL generation. A full core
 workload run remains a separate validation step.

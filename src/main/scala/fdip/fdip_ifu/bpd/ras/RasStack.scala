@@ -62,38 +62,36 @@ class BoomRasStack(implicit p: Parameters) extends RasModule()(p)
   val push = Mux(io.redirect.valid, io.redirect.isCall, io.spec.fire && io.spec.pushValid)
   val pushAddr = Mux(io.redirect.valid, io.redirect.callAddr, io.spec.pushAddr)
 
-  // Apply pop before push for the RISC-V PopAndPush hint. Pure pushes retain
-  // the old top as their predecessor; pure pops leave TOSW unchanged.
-  val afterPop = WireInit(base)
-  when(pop) {
-    when(tosrInRange(base.tosr, base.tosw)) {
-      afterPop.tosr := Mux(tosrInRange(base.nos, base.tosw), base.nos, bos.dec())
-    }
-    when(base.sctr > 0.U) {
-      afterPop.sctr := base.sctr - 1.U
-    }.otherwise {
-      afterPop.ssp := ptrDec(base.ssp)
-      afterPop.sctr := getTop(ptrDec(base.ssp), afterPop.tosr, base.tosw).ctr
-    }
-  }
-  val topAfterPop = getTop(afterPop.ssp, afterPop.tosr, afterPop.tosw)
-  val pushCtr = Mux(topAfterPop.retAddr === pushAddr && afterPop.sctr < counterMax,
-    afterPop.sctr + 1.U, 0.U)
+  // Push and pop are alternatives. Compute push from the checkpoint/current
+  // top directly, without passing through the pop pointer/counter logic.
+  val baseTop = getTop(base.ssp, base.tosr, base.tosw)
+  val repeatPush = baseTop.retAddr === pushAddr && base.sctr < counterMax
+  val pushCtr = Mux(repeatPush, base.sctr + 1.U, 0.U)
 
   when(io.redirect.valid || io.spec.fire) {
-    ssp := afterPop.ssp
-    sctr := afterPop.sctr
-    tosr := afterPop.tosr
-    tosw := afterPop.tosw
+    ssp := base.ssp
+    sctr := base.sctr
+    tosr := base.tosr
+    tosw := base.tosw
     when(push) {
-      specQueue(afterPop.tosw.value).retAddr := pushAddr
-      specQueue(afterPop.tosw.value).ctr := pushCtr
-      specNos(afterPop.tosw.value) := afterPop.tosr
-      tosr := afterPop.tosw
-      tosw := afterPop.tosw.inc()
+      specQueue(base.tosw.value).retAddr := pushAddr
+      specQueue(base.tosw.value).ctr := pushCtr
+      specNos(base.tosw.value) := base.tosr
+      tosr := base.tosw
+      tosw := base.tosw.inc()
       sctr := pushCtr
-      when(!(topAfterPop.retAddr === pushAddr && afterPop.sctr < counterMax)) {
-        ssp := ptrInc(afterPop.ssp)
+      when(!repeatPush) {
+        ssp := ptrInc(base.ssp)
+      }
+    }.elsewhen(pop) {
+      val popTosr = Mux(tosrInRange(base.tosr, base.tosw),
+        Mux(tosrInRange(base.nos, base.tosw), base.nos, bos.dec()), base.tosr)
+      tosr := popTosr
+      when(base.sctr > 0.U) {
+        sctr := base.sctr - 1.U
+      }.otherwise {
+        ssp := ptrDec(base.ssp)
+        sctr := getTop(ptrDec(base.ssp), popTosr, base.tosw).ctr
       }
     }
   }
@@ -102,31 +100,22 @@ class BoomRasStack(implicit p: Parameters) extends RasModule()(p)
   // next cycle's top/link reads without the delayed-write bypass of an SRAM.
   val commitBase = Mux(io.commit.metaSsp =/= csp, io.commit.metaSsp, csp)
   val commitTop = commitStack(commitBase)
-  val commitAfterPop = WireInit(commitBase)
-  val commitPopTop = WireInit(commitTop)
-  when(io.commit.popValid) {
-    when(commitTop.ctr > 0.U) {
-      commitPopTop.ctr := commitTop.ctr - 1.U
-    }.otherwise {
-      commitAfterPop := ptrDec(commitBase)
-      commitPopTop := commitStack(ptrDec(commitBase))
-    }
-  }
   when(io.commit.valid) {
-    when(io.commit.popValid) {
-      csp := commitAfterPop
-      when(commitTop.ctr > 0.U) {
-        commitStack(commitBase).ctr := commitTop.ctr - 1.U
-      }
-    }
     when(io.commit.pushValid) {
-      when(commitPopTop.retAddr === io.commit.pushAddr && commitPopTop.ctr < counterMax) {
-        commitStack(commitAfterPop).ctr := commitPopTop.ctr + 1.U
-        csp := commitAfterPop
+      when(commitTop.retAddr === io.commit.pushAddr && commitTop.ctr < counterMax) {
+        commitStack(commitBase).ctr := commitTop.ctr + 1.U
+        csp := commitBase
       }.otherwise {
-        csp := ptrInc(commitAfterPop)
-        commitStack(ptrInc(commitAfterPop)).retAddr := io.commit.pushAddr
-        commitStack(ptrInc(commitAfterPop)).ctr := 0.U
+        csp := ptrInc(commitBase)
+        commitStack(ptrInc(commitBase)).retAddr := io.commit.pushAddr
+        commitStack(ptrInc(commitBase)).ctr := 0.U
+      }
+    }.elsewhen(io.commit.popValid) {
+      when(commitTop.ctr > 0.U) {
+        csp := commitBase
+        commitStack(commitBase).ctr := commitTop.ctr - 1.U
+      }.otherwise {
+        csp := ptrDec(commitBase)
       }
     }
     when(io.commit.pushValid) {

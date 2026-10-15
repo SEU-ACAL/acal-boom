@@ -45,11 +45,8 @@ class BranchAttribute extends Bundle {
   //       So, just check rasAction should be enough.
   def isCall:          Bool = rasAction === BranchAttribute.RasAction.Push
   def isReturn:        Bool = rasAction === BranchAttribute.RasAction.Pop
-  def isReturnAndCall: Bool = rasAction === BranchAttribute.RasAction.PopAndPush
-
-  // hasPop = isPop || isPushAndPop, hasPush = isPush || isPushAndPop
-  def hasPop:  Bool = rasAction(BranchAttribute.RasAction.popBit)
-  def hasPush: Bool = rasAction(BranchAttribute.RasAction.pushBit)
+  def hasPop:  Bool = isReturn
+  def hasPush: Bool = isCall
 
   def needIttage: Bool = isIndirect && !hasPop
 
@@ -86,15 +83,13 @@ object BranchAttribute {
     // special indirect branches: return/call, refer to risc-v spec Table3. Return-address stack prediction hints
     // return: jalr with rs1=x1/x5 and rd!=x1/x5
     def Pop: UInt = (1 << popBit).U(width.W)
-    // call: jalr with rd=x1/x5 and rs1!=x1/x5; or rd=x1/x5 and rs1=rd. Or jal with rd=x1/x5
+    // Calls take priority: jal/jalr with rd=x1/x5 only push.
     def Push: UInt = (1 << pushBit).U(width.W)
-    // return & call: jalr with rd=x1/x5 and rs1=x1/x5 and rs1!=rd
-    def PopAndPush: UInt = ((1 << popBit) | (1 << pushBit)).U(width.W)
 
-    def apply(pop: Bool, push: Bool): UInt = push ## pop
+    def apply(pop: Bool, push: Bool): UInt = Mux(push, Push, Mux(pop, Pop, None))
 
     def assertLegal(value: UInt): Unit = {
-      assert(value < 4.U)
+      assert(value <= Push)
     }
   }
   def apply(branchType: UInt, rasAction: UInt, canAssert: Bool = true.B): BranchAttribute = {
@@ -126,15 +121,16 @@ object BranchAttribute {
     // for c.j/jr, we don't have rs
     val rs = Mux(isRVC(inst), Mux(branchType === BranchType.Direct, 0.U, inst(11, 7)), inst(19, 15))
 
-    // refer to risc-v spec Table3. Return-address stack prediction hints
+    // Only independent push/pop actions are supported. A link destination
+    // is always a call, including JALR between x1 and x5.
     val hasPush =
       // we do not support RV32C here, and in RV64C, c.jal should be decoded as c.addiw, so we ask !RVC here
       branchType === BranchType.Direct && isLink(rd) && !isRVC(inst) ||
         branchType === BranchType.Indirect && isLink(rd)
     val hasPop =
-      branchType === BranchType.Indirect && isLink(rs) && rd =/= rs
+      branchType === BranchType.Indirect && isLink(rs) && !isLink(rd)
 
-    val rasAction = Cat(hasPush, hasPop)
+    val rasAction = RasAction(hasPop, hasPush)
 
     apply(branchType, rasAction, canAssert)
   }
@@ -144,7 +140,6 @@ object BranchAttribute {
   def DirectCall:    BranchAttribute = apply(BranchType.Direct, RasAction.Push)
   def IndirectCall:  BranchAttribute = apply(BranchType.Indirect, RasAction.Push)
   def Return:        BranchAttribute = apply(BranchType.Indirect, RasAction.Pop)
-  def ReturnAndCall: BranchAttribute = apply(BranchType.Indirect, RasAction.PopAndPush)
   def OtherDirect:   BranchAttribute = apply(BranchType.Direct, RasAction.None)
   def OtherIndirect: BranchAttribute = apply(BranchType.Indirect, RasAction.None)
 

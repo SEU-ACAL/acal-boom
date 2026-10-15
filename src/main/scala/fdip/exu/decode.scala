@@ -691,8 +691,10 @@ class BranchDecode(implicit p: Parameters) extends BoomModule
   val cs_is_shadowable = bpd_csignals(3)(0)
   val cs_has_rs2 = bpd_csignals(4)(0)
 
-  io.out.is_call := (cs_is_jal || cs_is_jalr) && GetRd(io.inst) === RA
-  io.out.is_ret  := cs_is_jalr && GetRs1(io.inst) === BitPat("b00?01") && GetRd(io.inst) === X0
+  val is_link_dest = GetRd(io.inst) === 1.U || GetRd(io.inst) === 5.U
+  val is_link_src = GetRs1(io.inst) === 1.U || GetRs1(io.inst) === 5.U
+  io.out.is_call := (cs_is_jal || cs_is_jalr) && is_link_dest
+  io.out.is_ret  := cs_is_jalr && is_link_src && !is_link_dest
 
   io.out.target := Mux(cs_is_br, ComputeBranchTarget(io.pc, io.inst, xLen),
                                  ComputeJALTarget(io.pc, io.inst, xLen))

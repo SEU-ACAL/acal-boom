@@ -400,14 +400,8 @@ class BoomIFU(implicit p: Parameters) extends BoomModule()(p)
       Mux(f3_cfi_types(f3_cfi_idx) === CFI_JALR,
         BranchAttribute.BranchType.Indirect,
         BranchAttribute.BranchType.None)))
-  io.toFtq.predecode_infos.bits.br_infos.attribute.rasAction := Mux(
-    f3_call_mask(f3_cfi_idx) && f3_ret_mask(f3_cfi_idx),
-    BranchAttribute.RasAction.PopAndPush,
-    Mux(f3_call_mask(f3_cfi_idx),
-      BranchAttribute.RasAction.Push,
-      Mux(f3_ret_mask(f3_cfi_idx),
-        BranchAttribute.RasAction.Pop,
-        BranchAttribute.RasAction.None)))
+  io.toFtq.predecode_infos.bits.br_infos.attribute.rasAction :=
+    BranchAttribute.RasAction(f3_ret_mask(f3_cfi_idx), f3_call_mask(f3_cfi_idx))
 
   io.toFtq.predecode_infos.bits.br_infos.br_mask          := f3_br_mask.asUInt & f3_final_mask.asUInt   
   io.toFtq.predecode_infos.bits.ftq_idx                   := f3_req.ftq_idx
