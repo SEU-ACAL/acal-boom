@@ -18,6 +18,7 @@ class Prediction(implicit p: Parameters) extends BoomBundle()(p)
 {
   val cfiPosition = UInt(log2Ceil(fetchBytes).W)
   val target      = UInt(vaddrBitsExtended.W)
+  // val rawTarget   = UInt(BoomL1BTBParams().offsetSz.W)
   val attribute   = new BranchAttribute
   val taken       = Bool()
 }

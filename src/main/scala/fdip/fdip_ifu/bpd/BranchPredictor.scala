@@ -143,9 +143,11 @@ class BranchPredictor(implicit p: Parameters) extends BpdModule()(p)
   val s1_clear          = WireInit(false.B)
   val s1_valid          = RegInit(false.B)
 
+  val s1_compareMatrix = CompareMatrix(btb.io.s1_position)
  
 
   val s1_finalPrediction = WireInit(s1_prediction)
+
   val bpuTrain = Wire(Valid(new BpuTrain))
   bpuTrain.valid := io.fromFtq.train.valid
   bpuTrain.bits.startPc := io.fromFtq.train.bits.startPc
@@ -176,8 +178,7 @@ class BranchPredictor(implicit p: Parameters) extends BpdModule()(p)
   val s2_valid          = RegInit(false.B)
   val s2_redirect       = WireInit(false.B)
   val s2_clear          = WireInit(false.B)
-
-
+  val s2_compareMatrix   = RegEnable(s1_compareMatrix,s1_fire)
   val s2_tageResp = tage.io.tage_pred
   val s2_btbResp  = btb.io.resp
   val s2_jumpTakenVec = s2_btbResp.map{ btb=>
@@ -199,7 +200,7 @@ class BranchPredictor(implicit p: Parameters) extends BpdModule()(p)
     )
     )
   }))
-  val s2_compareMatrix = CompareMatrix(VecInit(s2_btbResp.map(_.bits.cfiPosition)))
+
   val s2_taken = s2_takenMask.reduce(_||_)
   val s2_firstTakenBranchOH = s2_compareMatrix.getLeastElementOH(s2_takenMask)
   val s2_firstTakenBranch = Mux1H(s2_firstTakenBranchOH, s2_btbResp)
@@ -270,26 +271,37 @@ class BranchPredictor(implicit p: Parameters) extends BpdModule()(p)
   val s1_previous_pred_info    = RegNext(io.toFtq.resp.bits.f1)
   dontTouch(s1_replay)
   s0_pc                 := MuxCase(io.reset_vector,
-  Seq(
-    (RegNext(reset.asBool) && !reset.asBool) -> io.reset_vector,
-    io.fromFtq.redirect_val                  -> io.fromFtq.redirect_pc,
-    (s2_redirect)     -> io.toFtq.resp.bits.f2.pred.target,
-    s1_replay                                -> s1_pc,
-    s1_valid           -> s1_finalPrediction.bits.target
+    Seq(
+      (RegNext(reset.asBool) && !reset.asBool) -> io.reset_vector,
+      io.fromFtq.redirect_val                  -> io.fromFtq.redirect_pc,
+      (s2_redirect)     -> io.toFtq.resp.bits.f2.pred.target,
+      s1_replay                                -> s1_pc,
+      s1_valid           -> s1_finalPrediction.bits.target
+    )
   )
-  )
+
   s0_valid              := (RegNext(reset.asBool) && !reset.asBool) || io.fromFtq.redirect_val ||
                            s2_redirect || s1_valid || s1_replay 
 
   // A taken branch can target the sequential next fetch block, so matching
   // next PCs do not imply matching predictions. Correct the FTQ entry and
   // speculative history when direction or the taken CFI position changes too.
+  val s2_retTargetDiff    = s1_previous_pred_info.pred.target =/= ras.io.topRetAddr
+  val s2_btbTargetDiffVec =  s2_btbResp.map{btb =>
+    btb.valid && (btb.bits.target =/= s1_previous_pred_info.pred.target)
+  }
+  val s2_btbTargetDiff = Mux1H(s2_firstTakenBranchOH, s2_btbTargetDiffVec)
+  val s2_fallThroughDiff = s1_previous_pred_info.pred.target =/= nextFetch(s2_pc)
+  val s2_targetDiff =
+    MuxCase(s2_fallThroughDiff, Seq(
+      s2_useRas -> s2_retTargetDiff,
+      s2_firstTakenBranch.valid -> s2_btbTargetDiff
+    ))
   val s2_directionDiff = s1_previous_pred_info.pred.taken =/= s2_prediction.taken
   val s2_positionDiff = s1_previous_pred_info.pred.taken && s2_prediction.taken &&
     (s1_previous_pred_info.pred.cfiPosition =/= s2_prediction.cfiPosition)
-  val s2_targetDiff = s1_previous_pred_info.pred.target =/= s2_prediction.target
   s2_redirect := io.toFtq.resp.bits.f2.valid && s1_previous_pred_info.valid &&
-    s2_valid && (s2_directionDiff || s2_positionDiff || s2_targetDiff)
+    (s2_directionDiff || s2_positionDiff || s2_targetDiff)
  
   s1_clear                    := io.fromFtq.redirect_val || (s2_redirect) 
   s2_clear                    := io.fromFtq.redirect_val

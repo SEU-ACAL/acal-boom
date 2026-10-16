@@ -43,6 +43,7 @@ object L1BtbMetaTrainCheck {
       val baseCtr = Output(Vec(nWays, UInt(2.W)))
       val candidateMask = Output(UInt(nWays.W))
       val victim = Output(UInt(log2Ceil(nWays).W))
+      val readCtr = Output(Vec(nWays, UInt(2.W)))
     })
     probe.hit := t1_blockHits
     probe.cfiHit := t1_cfiHit
@@ -53,6 +54,7 @@ object L1BtbMetaTrainCheck {
     probe.baseCtr := t1_baseCtr
     probe.candidateMask := t1_candidateMask
     probe.victim := replacementWay
+    probe.readCtr := s1_req_rcnt
   }
 
   private def zeroInputs(data: Data): Unit = data match {
@@ -71,7 +73,11 @@ object L1BtbMetaTrainCheck {
       Array("--repl-seq-mem", "--repl-seq-mem-file=" + conf.toString))
     val source = scala.io.Source.fromFile(conf)
     val memories = try source.getLines().filter(_.startsWith("name ")).toSeq finally source.close()
-    require(memories.size == 2 && memories.forall(_.trim.endsWith("ports write,read")),
+    require(memories.size == 2 && memories.forall { line =>
+      val tokens = line.split("\\s+").grouped(2).map(a => a(0) -> a(1)).toMap
+      tokens("ports").split(',').toSet == Set("write", "read") ||
+        tokens("ports").split(',').toSet == Set("mwrite", "read")
+    },
       s"BTB entries and counters must each have one write and one read port: $memories")
 
     simulate(new Probe) { d =>
@@ -167,6 +173,32 @@ object L1BtbMetaTrainCheck {
       d.io.resp(allocatedWay).bits.target.expect(pc + 128)
       d.io.meta(allocatedWay).valid.expect(true.B); d.io.meta(allocatedWay).bits.hit.expect(true.B)
       d.io.meta(allocatedWay).bits.ctr.expect(2)
+
+      // Fill every folded slot and update all counter ways in the same cycle.
+      // Each earlier conditional is NT and the final CFI is taken.
+      resetBtb()
+      val expectedCounters = (0 until 4).map { slot =>
+        val start = pc + slot * 16
+        train(position = 7, startPc = start)
+        for (way <- 0 until 4) meta(way, 2 * way + 1, (slot + way) % 4)
+        d.clock.step()
+        val expected = (0 until 4).map { way =>
+          val old = (slot + way) % 4
+          if (way == 3) (old + 1) min 3 else (old - 1) max 0
+        }
+        for (way <- 0 until 4) {
+          d.probe.ctrWrite(way).expect(true.B)
+          d.probe.ctr(way).expect(expected(way))
+        }
+        d.io.train.valid.poke(false); d.clock.step()
+        expected
+      }
+      for (slot <- Seq(3, 0, 2, 1, 0, 3)) {
+        d.io.f0_valid.poke(true)
+        d.io.f0_pc.poke(pc + slot * 16)
+        d.clock.step()
+        for (way <- 0 until 4) d.probe.readCtr(way).expect(expectedCounters(slot)(way))
+      }
     }
     println("PASS: L1 BTB metadata training, hit validity, counter forwarding, stage alignment, allocation and 1R1W SRAM ports")
   }

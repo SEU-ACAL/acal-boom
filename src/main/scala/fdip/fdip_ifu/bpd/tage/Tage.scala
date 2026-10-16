@@ -8,7 +8,7 @@ import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tilelink._
 
 import boom.fdip.common._
-import boom.fdip.util.{BoomCoreStringPrefix, MaskLower, WrapInc}
+import boom.fdip.util.{BoomCoreStringPrefix, FoldedSyncReadMem, MaskLower, WrapInc}
 import boom.fdip.ifu._
 import boom.fdip.ifu.bpd._
 import boom.perf._
@@ -37,8 +37,25 @@ class TageTable(val nRows: Int, val tagSz: Int, val histLength: Int, val uBitPer
 
 
 
-  val usefulCnt  = Seq.fill(TageNways){SyncReadMem(nRows, UInt(2.W))}
-  val table      = Seq.fill(TageNways){SyncReadMem(nRows,new TageEntry)}
+  // Ways share the hash index within a table.  Different history tables keep
+  // their own SRAMs and independent read/write addresses.
+  val usefulCnt = Module(new FoldedSyncReadMem(UInt(2.W), nRows,
+    fold = tageParams.usefulSRAMFold, way = TageNways, readWriteBypass = false))
+  val table = Module(new FoldedSyncReadMem(new TageEntry, nRows,
+    way = TageNways, readWriteBypass = false))
+
+  table.io.ren := io.readReq.head.valid
+  table.io.raddr := io.readReq.head.bits.setIdx
+  usefulCnt.io.ren := io.readReq.head.valid
+  usefulCnt.io.raddr := io.readReq.head.bits.setIdx
+  for (i <- 1 until TageNways) {
+    assert(io.readReq(i).valid === io.readReq.head.valid,
+      "TAGE SRAM ways must share their read enable")
+    when (io.readReq(i).valid) {
+      assert(io.readReq(i).bits.setIdx === io.readReq.head.bits.setIdx,
+        "TAGE SRAM ways must share their read index")
+    }
+  }
 
   val clear_u_ctr = RegInit(0.U((log2Ceil(uBitPeriod) + log2Ceil(nRows) + 1).W))
 
@@ -49,8 +66,8 @@ class TageTable(val nRows: Int, val tagSz: Int, val histLength: Int, val uBitPer
 
 
   for(i <- 0 until TageNways){
-    val readEntryResp = table(i).read(io.readReq(i).bits.setIdx, io.readReq(i).valid)
-    val readUsefulResp = usefulCnt(i).read(io.readReq(i).bits.setIdx, io.readReq(i).valid)
+    val readEntryResp = table.io.rdata(i)
+    val readUsefulResp = usefulCnt.io.rdata(i)
     io.readResp(i).valid := readEntryResp.valid
     io.readResp(i).ctr := readEntryResp.ctr
     io.readResp(i).tag := readEntryResp.tag
@@ -71,24 +88,21 @@ class TageTable(val nRows: Int, val tagSz: Int, val histLength: Int, val uBitPer
   when (doing_reset) { clear_u_ctr := 1.U } .otherwise { clear_u_ctr := clear_u_ctr + 1.U }
   io.clearUseful.valid := !doing_reset && doing_clear_u
   io.clearUseful.bits := clear_u_idx
+  table.io.wen := doing_reset || io.writeEntryAccepted.asUInt.orR
+  table.io.waddr := Mux(doing_reset, reset_idx, io.writeReq.bits.setIdx)
+  usefulCnt.io.wen := doing_reset || doing_clear_u || io.writeUsefulAccepted.asUInt.orR
+  usefulCnt.io.waddr := Mux(doing_reset, reset_idx,
+    Mux(doing_clear_u, clear_u_idx, io.writeReq.bits.setIdx))
   for(i <- 0 until TageNways) {
     io.writeEntryAccepted(i) := !doing_reset && io.writeReq.valid &&
       io.writeReq.bits.writeEntry(i) && io.writeReq.bits.wayMask(i)
     io.writeUsefulAccepted(i) := !doing_reset && !doing_clear_u &&
       io.writeReq.valid && io.writeReq.bits.writeUseful(i) && io.writeReq.bits.wayMask(i)
 
-    when(doing_reset || doing_clear_u || (io.writeReq.valid && io.writeReq.bits.writeUseful(i) && io.writeReq.bits.wayMask(i))){
-      usefulCnt(i).write(
-        Mux(doing_reset, reset_idx, Mux(doing_clear_u, clear_u_idx, io.writeReq.bits.setIdx)),
-        Mux(doing_reset || doing_clear_u, 0.U, io.writeReq.bits.u(i))
-      )
-    }
-    when(doing_reset|| (io.writeReq.valid && io.writeReq.bits.writeEntry(i) && io.writeReq.bits.wayMask(i))){
-      table(i).write(
-        Mux(doing_reset, reset_idx, io.writeReq.bits.setIdx),
-        Mux(doing_reset, 0.U.asTypeOf(new TageEntry), io.writeReq.bits.entry(i))
-      )
-    }
+    usefulCnt.io.wmask(i) := doing_reset || doing_clear_u || io.writeUsefulAccepted(i)
+    usefulCnt.io.wdata(i) := Mux(doing_reset || doing_clear_u, 0.U, io.writeReq.bits.u(i))
+    table.io.wmask(i) := doing_reset || io.writeEntryAccepted(i)
+    table.io.wdata(i) := Mux(doing_reset, 0.U.asTypeOf(new TageEntry), io.writeReq.bits.entry(i))
   }
 }
 
@@ -238,9 +252,19 @@ class TageBranchPredictor(implicit p: Parameters) extends TageModule()(p)
       params.tableInfo(idx)._2
     )._1
   })
+  // Each BTB slot has one lookup tag per history table. Compare the SRAM
+  // response in S1, then register the hits alongside the entries for S2.
+  val s1_hitMask = VecInit(s1_tag.map { tags =>
+    VecInit(tables.zip(tags).map { case (table, tag) =>
+      VecInit(table.io.readResp.map { resp =>
+        resp.valid && resp.tag === tag
+      })
+    })
+  })
   val s2_hashIdx = RegNext(s1_hashIdx)
   val s2_ghist = RegNext(s1_ghist)
 
+  val s2_hitMask = RegNext(s1_hitMask)
 	val s2_tageResults = RegNext(tableResults)
   val s2_baseWeak = RegNext(io.fromBtb.s1_weak)
 	val s2_tag = RegNext(s1_tag)
@@ -248,11 +272,9 @@ class TageBranchPredictor(implicit p: Parameters) extends TageModule()(p)
 
 	s2_results.zipWithIndex.foreach { case (branch, i) =>
 		val position =  branch.bits.cfiPosition
-		val hitMask = VecInit(s2_tageResults.zipWithIndex.map{case(res,idx)=>
-        VecInit((0 until TageNways).map{way=>
-          res(way).valid && res(way).tag === s2_tag(i)(idx) && res(way).valid && branch.bits.attribute.isConditional
-        })
-			})
+    // Branch attributes arrive with the BTB result in S2. TAGE only provides
+    // direction predictions for conditional branches.
+    val hitMask = s2_hitMask(i)
 		for (tableIdx <- 0 until tageNTables; wayIdx <- 0 until TageNways) {
 			val traceEntry = s2_tageResults(tableIdx)(wayIdx)
 			val tagePredictionTraceRecord = Wire(new TagePredictionTrace)
@@ -276,8 +298,8 @@ class TageBranchPredictor(implicit p: Parameters) extends TageModule()(p)
 				s"predict-t${tableIdx}-w${i}-way${wayIdx}"
 			)(clock, reset)
 		}
-    val hasProvider = hitMask.map(_.reduce(_||_)).reduce(_||_)
-    val providerHitTableMask = hitMask.map(_.reduce(_||_))
+    val hasProvider = hitMask.map(_.asUInt.orR).reduce(_||_)
+    val providerHitTableMask = hitMask.map(_.asUInt.orR)
     val providerOH = PriorityEncoderOH(providerHitTableMask.reverse).reverse
     val providerIdx = OHToUInt(providerOH)
     val providerHitwayMask = VecInit(PriorityEncoderOH(hitMask(providerIdx)))
@@ -425,39 +447,72 @@ Train Stage
   val t0_allocateWayMask = Mux(t0_mispredHitTableMask.reduce(_||_) && t0_tageMeta.allocate(t0_mispredHitTableMetaIdx).valid,
           Mux(t0_allocWayMasks(t0_allocateTableIdx).andR,t0_randAllocWayMask,PriorityEncoderOH(t0_allocWayMasks(t0_allocateTableIdx))),t0_randAllocWayMask)
 
-  val t0_providerState = t0_tageMeta.provider.zip(t0_btbMeta).zipWithIndex.map {
+  // T0 prepares stable lookup keys before the training pipeline register.
+  // Keep the newest-state lookup in T1 so back-to-back updates see the previous
+  // request's accepted SRAM write through ctrWriteBypass.
+  val t0_providerIdx = VecInit(t0_tageMeta.provider.map { provider =>
+    t0_hashIdx(provider.bits)
+  })
+  val t0_providerTag = VecInit(t0_tageMeta.provider.zip(t0_btbMeta).map {
+    case (provider, btb) => t0_hashTag(provider.bits) ^ btb.bits.position
+  })
+
+  // One committed training request per cycle; bubbles must not repeat writes.
+  // Capture hashes now rather than delaying the checkpoint pointer and reading
+  // the live PHR ring again after it may have changed.
+  val t1_valid = RegNext(t0_valid, false.B)
+  val t1_pc = RegEnable(t0_pc, t0_valid)
+  val t1_ghist = RegEnable(t0_ghist, t0_valid)
+  val t1_cfi = RegEnable(t0_cfi, t0_valid)
+  val t1_btbMeta = RegEnable(t0_btbMeta, t0_valid)
+  val t1_tageMeta = RegEnable(t0_tageMeta, t0_valid)
+  val t1_hashIdx = RegEnable(t0_hashIdx, t0_valid)
+  val t1_hashTag = RegEnable(t0_hashTag, t0_valid)
+  val t1_providerIdx = RegEnable(t0_providerIdx, t0_valid)
+  val t1_providerTag = RegEnable(t0_providerTag, t0_valid)
+  val t1_needAllocate = RegEnable(t0_needAllocate, t0_valid)
+  val t1_canAllocate = RegEnable(t0_canAllocate, t0_valid)
+  val t1_allocateTableIdx = RegEnable(t0_allocateTableIdx, t0_valid)
+  val t1_allocateWayMask = RegEnable(t0_allocateWayMask, t0_valid)
+  val t1_allocTableMask = RegEnable(t0_allocTableMask, t0_valid)
+  val t1_mispredHasProvider = RegEnable(t0_mispredHasProvider, t0_valid)
+  val t1_mispredHitTableMeta = RegEnable(t0_mispredHitTableMeta, t0_valid)
+  val t1_providerIsLongest = RegEnable(t0_providerIsLongest, t0_valid)
+  val t1_instOffset = t1_pc(log2Ceil(fetchBytes)-1, 1)
+
+  val t1_providerState = t1_tageMeta.provider.zip(t1_btbMeta).zipWithIndex.map {
     case ((provider, btb), idx) =>
       val tableIdx = provider.bits
-      val providerWayMask = t0_tageMeta.provider_wayMask(idx)
+      val providerWayMask = t1_tageMeta.provider_wayMask(idx)
       val bypassWayHits = ctrWriteBypass.map { entry =>
         VecInit((0 until TageNways).map { way =>
           // Zero-extend per-table addresses before dynamic table selection.
           val bypassIdx = VecInit(entry.idx.map(_(way)))(tableIdx)
           provider.valid && providerWayMask(way) && entry.valid(tableIdx)(way) &&
-            bypassIdx === t0_hashIdx(tableIdx) &&
-            entry.tag(tableIdx)(way) === (t0_hashTag(tableIdx) ^ btb.bits.position)
+            bypassIdx === t1_providerIdx(idx) &&
+            entry.tag(tableIdx)(way) === t1_providerTag(idx)
         })
       }
-      val altOnNaIdx = Cat(tableIdx, t0_tageMeta.altConf(idx))
-      val altNeedUpdate = provider.valid && (t0_tageMeta.provider_ctr(idx) ===3.U || t0_tageMeta.provider_ctr(idx) ===4.U) &&
-      t0_tageMeta.alt_differs(idx)
+      val altOnNaIdx = Cat(tableIdx, t1_tageMeta.altConf(idx))
+      val altNeedUpdate = provider.valid && (t1_tageMeta.provider_ctr(idx) ===3.U || t1_tageMeta.provider_ctr(idx) ===4.U) &&
+      t1_tageMeta.alt_differs(idx)
       /*
       1. 如果provider的position小于t0 cfi 且t0 taken 此时provider一定正确
 
       */
-      val t0_taken = t0_cfi.taken
+      val t1_taken = t1_cfi.taken
       val providerNormal =
         provider.valid &&
         btb.valid &&
-        btb.bits.position >= t0_instOffset &&
-        (!t0_cfi.valid || btb.bits.position < t0_cfi.position)
-      val providerIsCfi = provider.valid && btb.valid && btb.bits.position === t0_cfi.position && t0_cfi.valid
+        btb.bits.position >= t1_instOffset &&
+        (!t1_cfi.valid || btb.bits.position < t1_cfi.position)
+      val providerIsCfi = provider.valid && btb.valid && btb.bits.position === t1_cfi.position && t1_cfi.valid
 
-      val incUseAltOnNa = altNeedUpdate && t0_tageMeta.alt_differs(idx) && (providerNormal && t0_tageMeta.provider_ctr(idx)(2) =/= 0.U ||
-        providerIsCfi && t0_tageMeta.provider_ctr(idx)(2)=/=t0_taken)
+      val incUseAltOnNa = altNeedUpdate && t1_tageMeta.alt_differs(idx) && (providerNormal && t1_tageMeta.provider_ctr(idx)(2) =/= 0.U ||
+        providerIsCfi && t1_tageMeta.provider_ctr(idx)(2)=/=t1_taken)
 
-      val decUseAltOnNa = altNeedUpdate && (providerNormal && t0_tageMeta.provider_ctr(idx)(2) === 0.U ||
-        providerIsCfi && t0_tageMeta.provider_ctr(idx)(2)===t0_taken)
+      val decUseAltOnNa = altNeedUpdate && (providerNormal && t1_tageMeta.provider_ctr(idx)(2) === 0.U ||
+        providerIsCfi && t1_tageMeta.provider_ctr(idx)(2)===t1_taken)
 
       val bypassHits = VecInit(bypassWayHits.map(_.reduce(_ || _)))
       val bypassCtrByEntry = ctrWriteBypass.zip(bypassWayHits).map { case (entry, entryWayHit) =>
@@ -473,19 +528,19 @@ Train Stage
       }
       val bypassCtr = Mux1H(PriorityEncoderOH(bypassHits), bypassCtrByEntry)
       val bypassU = Mux1H(PriorityEncoderOH(bypassUHits), bypassUByEntry)
-      (Mux(bypassHits.asUInt.orR, bypassCtr, t0_tageMeta.provider_ctr(idx)),
-        Mux(bypassUHits.asUInt.orR, bypassU, t0_tageMeta.provider_u(idx)),altOnNaIdx, incUseAltOnNa, decUseAltOnNa)
+      (Mux(bypassHits.asUInt.orR, bypassCtr, t1_tageMeta.provider_ctr(idx)),
+        Mux(bypassUHits.asUInt.orR, bypassU, t1_tageMeta.provider_u(idx)),altOnNaIdx, incUseAltOnNa, decUseAltOnNa)
   }
-  val t0_providerCtr = VecInit(t0_providerState.map(_._1))
-  val t0_providerU = VecInit(t0_providerState.map(_._2))
-  val t0_altOnNaIdx = VecInit(t0_providerState.map(_._3))
-  val t0_incUseAltOnNa = VecInit(t0_providerState.map(_._4))
-  val t0_decUseAltOnNa = VecInit(t0_providerState.map(_._5))
+  val t1_providerCtr = VecInit(t1_providerState.map(_._1))
+  val t1_providerU = VecInit(t1_providerState.map(_._2))
+  val t1_altOnNaIdx = VecInit(t1_providerState.map(_._3))
+  val t1_incUseAltOnNa = VecInit(t1_providerState.map(_._4))
+  val t1_decUseAltOnNa = VecInit(t1_providerState.map(_._5))
 
   useAltOnNa.zipWithIndex.foreach{case(reg,idx)=>
-    val matchIdxMask = t0_altOnNaIdx.map(_ === idx.U)
-    val incMask = VecInit(matchIdxMask.zip(t0_incUseAltOnNa).map{case(m,inc)=>m && inc})
-    val decMask = VecInit(matchIdxMask.zip(t0_decUseAltOnNa).map{case(m,dec)=>m && dec})
+    val matchIdxMask = t1_altOnNaIdx.map(_ === idx.U)
+    val incMask = VecInit(matchIdxMask.zip(t1_incUseAltOnNa).map{case(m,inc)=>m && inc})
+    val decMask = VecInit(matchIdxMask.zip(t1_decUseAltOnNa).map{case(m,dec)=>m && dec})
     val incCtr = PopCount(incMask)
     val decCtr = PopCount(decMask)
     val isInc = incCtr > decCtr
@@ -494,7 +549,7 @@ Train Stage
 
     val newVal = Mux(isInc, Mux(reg +& step >= (((1<<UseAltOnNaWidth)-1).U), (((1<<UseAltOnNaWidth)-1).U), reg + step),
       Mux(update,Mux(reg < step, 0.U, reg - step),reg))
-    when(t0_valid && update){
+    when(t1_valid && update){
       useAltOnNa(idx) := newVal
     }
   }
@@ -503,31 +558,31 @@ Train Stage
     CTR taken 111 和NT 000都不更新
     br_mask 可以得到不taken cfi可以得到taken 信息
      */
-    val t0_providerUpdateInfo = (0 until tageNTables).map{i=>
-      val t0_wayInfo = (0 until TageNways).map{way =>
-        val updateInfo = t0_tageMeta.provider.zip(t0_btbMeta).zipWithIndex.map{case((p,btb),idx)=>
+    val t1_providerUpdateInfo = (0 until tageNTables).map{i=>
+      val t1_wayInfo = (0 until TageNways).map{way =>
+        val updateInfo = t1_tageMeta.provider.zip(t1_btbMeta).zipWithIndex.map{case((p,btb),idx)=>
 
-          val hitWay = t0_tageMeta.provider_wayMask(idx)(way)
-          val hasProvider = t0_valid && p.valid && p.bits === i.U && hitWay
+          val hitWay = t1_tageMeta.provider_wayMask(idx)(way)
+          val hasProvider = t1_valid && p.valid && p.bits === i.U && hitWay
           // Entries before this request's start PC were not executed.
-          val btbCondHit = t0_valid && btb.valid && btb.bits.hit &&
-            btb.bits.attribute.isConditional && btb.bits.position >= t0_instOffset
+          val btbCondHit = t1_valid && btb.valid && btb.bits.hit &&
+            btb.bits.attribute.isConditional && btb.bits.position >= t1_instOffset
           // A normal update is for a conditional branch before the resolved CFI.
           // If the block has no resolved CFI, every visible conditional branch is NT.
-          val normalPosition = !t0_cfi.valid || btb.bits.position < t0_cfi.position
+          val normalPosition = !t1_cfi.valid || btb.bits.position < t1_cfi.position
           val normalHit = hasProvider && btbCondHit && normalPosition
           // The end-CFI update must refer to a real conditional BTB hit; comparing
           // position alone can otherwise train an invalid way (position defaults 0).
-          val endCfiHit = hasProvider && btbCondHit && t0_cfi.valid &&
-            t0_cfi.attribute.isConditional && t0_cfi.position === btb.bits.position
+          val endCfiHit = hasProvider && btbCondHit && t1_cfi.valid &&
+            t1_cfi.attribute.isConditional && t1_cfi.position === btb.bits.position
 
-          val normalNeedUpdateCtr = normalHit && t0_providerCtr(idx) =/= 0.U
+          val normalNeedUpdateCtr = normalHit && t1_providerCtr(idx) =/= 0.U
           val normalIncCtr = normalHit && !normalNeedUpdateCtr
 
           val endCfiNeedUpdateCtr =  endCfiHit &&
-          !(t0_providerCtr(idx) === 7.U && t0_cfi.taken ||
-          t0_providerCtr(idx) === 0.U && !t0_cfi.taken)
-          val endCfiIncCtr = endCfiNeedUpdateCtr && t0_cfi.taken
+          !(t1_providerCtr(idx) === 7.U && t1_cfi.taken ||
+          t1_providerCtr(idx) === 0.U && !t1_cfi.taken)
+          val endCfiIncCtr = endCfiNeedUpdateCtr && t1_cfi.taken
 
 
           //normal默认是不taken
@@ -536,15 +591,15 @@ Train Stage
           val usefulProviderCandidate = hasProvider
           val usefulBtbCandidate = usefulProviderCandidate && btbCondHit
           val usefulPositionCandidate = usefulBtbCandidate && (normalPosition ||
-            (t0_cfi.valid && t0_cfi.attribute.isConditional &&
-              t0_cfi.position === btb.bits.position))
-          val usefulAltCandidate = usefulPositionCandidate && t0_tageMeta.alt_differs(idx)
+            (t1_cfi.valid && t1_cfi.attribute.isConditional &&
+              t1_cfi.position === btb.bits.position))
+          val usefulAltCandidate = usefulPositionCandidate && t1_tageMeta.alt_differs(idx)
           val usefulCorrectCandidate = usefulAltCandidate && Mux(
             endCfiHit,
-            t0_tageMeta.provider_ctr(idx)(2) === t0_cfi.taken,
-            !t0_tageMeta.provider_ctr(idx)(2))
+            t1_tageMeta.provider_ctr(idx)(2) === t1_cfi.taken,
+            !t1_tageMeta.provider_ctr(idx)(2))
           val usefulNotSaturatedCandidate = usefulCorrectCandidate &&
-            t0_providerU(idx) =/= 3.U
+            t1_providerU(idx) =/= 3.U
           val normalNeedUpdateUseful = usefulNotSaturatedCandidate && normalHit
           val endCfiNeedUpdateUseful = usefulNotSaturatedCandidate && endCfiHit
 
@@ -563,75 +618,75 @@ Train Stage
         val incCtr        = VecInit(updateInfo.map(_._2))
         val updateUseful  = VecInit(updateInfo.map(_._3))
         val hits             = VecInit(updateInfo.map(_._4))
-        val hitPosition = Mux1H(hits, t0_btbMeta.map(_.bits.position))
+        val hitPosition = Mux1H(hits, t1_btbMeta.map(_.bits.position))
         (needUpdateCtr.reduce(_||_), incCtr.reduce(_||_), updateUseful.reduce(_||_),hits, hitPosition,
           VecInit(updateInfo.map(_._5)), VecInit(updateInfo.map(_._6)),
           VecInit(updateInfo.map(_._7)), VecInit(updateInfo.map(_._8)),
           VecInit(updateInfo.map(_._9)), VecInit(updateInfo.map(_._10)))
       }
-      t0_wayInfo
+      t1_wayInfo
     }
-    val t0_providerUpdateNeed = t0_providerUpdateInfo.map { ways =>
+    val t1_providerUpdateNeed = t1_providerUpdateInfo.map { ways =>
       VecInit(ways.map(_._1))
     }
-    val t0_providerUpdateInc = t0_providerUpdateInfo.map { ways =>
+    val t1_providerUpdateInc = t1_providerUpdateInfo.map { ways =>
       VecInit(ways.map(_._2))
     }
-    val t0_providerUpdateUseful = t0_providerUpdateInfo.map { ways =>
+    val t1_providerUpdateUseful = t1_providerUpdateInfo.map { ways =>
       VecInit(ways.map(_._3))
     }
-    val t0_hitBtbVec = t0_providerUpdateInfo.map { ways =>
+    val t1_hitBtbVec = t1_providerUpdateInfo.map { ways =>
       ways.map(_._4)
     }
-    val t0_hitPosition = t0_providerUpdateInfo.map { ways =>
+    val t1_hitPosition = t1_providerUpdateInfo.map { ways =>
       VecInit(ways.map(_._5))
     }
     for (i <- 0 until tageNTables) {
-      val allocTable = t0_needAllocate && t0_canAllocate &&
-        t0_allocateTableIdx === i.U
+      val allocTable = t1_needAllocate && t1_canAllocate &&
+        t1_allocateTableIdx === i.U
       val writeWayMask = VecInit((0 until TageNways).map { way =>
-        val doAlloc = allocTable && t0_allocateWayMask(way)
-        val doUpdate = t0_providerUpdateNeed(i)(way) ||
-          t0_providerUpdateUseful(i)(way)
+        val doAlloc = allocTable && t1_allocateWayMask(way)
+        val doUpdate = t1_providerUpdateNeed(i)(way) ||
+          t1_providerUpdateUseful(i)(way)
         doAlloc || doUpdate
       })
 
-      tables(i).io.writeReq.valid := t0_valid && writeWayMask.asUInt.orR
-      tables(i).io.writeReq.bits.setIdx := t0_hashIdx(i)
+      tables(i).io.writeReq.valid := t1_valid && writeWayMask.asUInt.orR
+      tables(i).io.writeReq.bits.setIdx := t1_hashIdx(i)
       tables(i).io.writeReq.bits.wayMask := writeWayMask
 
       for (j <- 0 until TageNways) {
-        val doAlloc = allocTable && t0_allocateWayMask(j)
-        val doUpdate = t0_providerUpdateNeed(i)(j) ||
-          t0_providerUpdateUseful(i)(j)
-        val writeEntryEn = t0_valid && (doAlloc || doUpdate)
-        val hitBtbVec = t0_hitBtbVec(i)(j)
+        val doAlloc = allocTable && t1_allocateWayMask(j)
+        val doUpdate = t1_providerUpdateNeed(i)(j) ||
+          t1_providerUpdateUseful(i)(j)
+        val writeEntryEn = t1_valid && (doAlloc || doUpdate)
+        val hitBtbVec = t1_hitBtbVec(i)(j)
         val hitBtb = hitBtbVec.reduce(_ || _)
-        val hitTageCtr = Mux1H(hitBtbVec, t0_providerCtr)
-        val hitTageU = Mux1H(hitBtbVec, t0_providerU)
-        val hitPosition = t0_hitPosition(i)(j)
+        val hitTageCtr = Mux1H(hitBtbVec, t1_providerCtr)
+        val hitTageU = Mux1H(hitBtbVec, t1_providerU)
+        val hitPosition = t1_hitPosition(i)(j)
         val hitNewCtr = Mux(
-          t0_providerUpdateNeed(i)(j),
-          inc_ctr(hitTageCtr, t0_providerUpdateInc(i)(j)),
+          t1_providerUpdateNeed(i)(j),
+          inc_ctr(hitTageCtr, t1_providerUpdateInc(i)(j)),
           hitTageCtr)
-        val hitNewU = inc_u(hitTageU, t0_providerUpdateUseful(i)(j))
-        val trainPosition = Mux(doAlloc, t0_cfi.position, hitPosition)
-        val trainIsEndCfi = t0_cfi.valid &&
-          t0_cfi.attribute.isConditional && hitBtb &&
-          hitPosition === t0_cfi.position
+        val hitNewU = inc_u(hitTageU, t1_providerUpdateUseful(i)(j))
+        val trainPosition = Mux(doAlloc, t1_cfi.position, hitPosition)
+        val trainIsEndCfi = t1_cfi.valid &&
+          t1_cfi.attribute.isConditional && hitBtb &&
+          hitPosition === t1_cfi.position
         val trainActualTaken = Mux(
           doAlloc,
-          t0_cfi.taken,
-          trainIsEndCfi && t0_cfi.taken)
+          t1_cfi.taken,
+          trainIsEndCfi && t1_cfi.taken)
 
         tables(i).io.writeReq.bits.writeEntry(j)   := writeEntryEn
-        tables(i).io.writeReq.bits.writeUseful(j)  := t0_valid &&
-          (doAlloc || t0_providerUpdateUseful(i)(j))
+        tables(i).io.writeReq.bits.writeUseful(j)  := t1_valid &&
+          (doAlloc || t1_providerUpdateUseful(i)(j))
         tables(i).io.writeReq.bits.entry(j).valid  := writeEntryEn
         tables(i).io.writeReq.bits.entry(j).tag    :=
-          t0_hashTag(i) ^ Mux(doAlloc, t0_cfi.position, hitPosition)
+          t1_hashTag(i) ^ Mux(doAlloc, t1_cfi.position, hitPosition)
         tables(i).io.writeReq.bits.entry(j).ctr    :=
-          Mux(doAlloc, Mux(t0_cfi.taken, 4.U, 3.U), hitNewCtr)
+          Mux(doAlloc, Mux(t1_cfi.taken, 4.U, 3.U), hitNewCtr)
         tables(i).io.writeReq.bits.u(j)            :=
           Mux(doAlloc, 0.U(2.W), hitNewU)
         val writeReq = tables(i).io.writeReq
@@ -641,23 +696,23 @@ Train Stage
         // Preserve the allocation context for both allocation and ordinary
         // update writes so T5-only masks can be distinguished from selection
         // among multiple eligible tables.
-        tageTrainTraceRecord.providerIdx := t0_mispredHitTableMeta.bits
-        tageTrainTraceRecord.providerValid := t0_mispredHasProvider
-        tageTrainTraceRecord.allocateMask := t0_allocTableMask
-        tageTrainTraceRecord.selectedAllocTable := t0_allocateTableIdx
-        tageTrainTraceRecord.providerIsLongest := t0_providerIsLongest
-        tageTrainTraceRecord.startPc := t0_pc
+        tageTrainTraceRecord.providerIdx := t1_mispredHitTableMeta.bits
+        tageTrainTraceRecord.providerValid := t1_mispredHasProvider
+        tageTrainTraceRecord.allocateMask := t1_allocTableMask
+        tageTrainTraceRecord.selectedAllocTable := t1_allocateTableIdx
+        tageTrainTraceRecord.providerIsLongest := t1_providerIsLongest
+        tageTrainTraceRecord.startPc := t1_pc
         tageTrainTraceRecord.cfiPosition := trainPosition
-        tageTrainTraceRecord.ghist := t0_ghist
-        tageTrainTraceRecord.idx := t0_hashIdx(i)
-        tageTrainTraceRecord.baseTag := t0_hashTag(i)
+        tageTrainTraceRecord.ghist := t1_ghist
+        tageTrainTraceRecord.idx := t1_hashIdx(i)
+        tageTrainTraceRecord.baseTag := t1_hashTag(i)
         tageTrainTraceRecord.tag := writeReq.bits.entry(j).tag
         tageTrainTraceRecord.actualTaken := trainActualTaken
         tageTrainTraceRecord.cfiValid := doAlloc || trainIsEndCfi
         tageTrainTraceRecord.mispredict := doAlloc ||
-          (trainIsEndCfi && t0_cfi.mispredict)
+          (trainIsEndCfi && t1_cfi.mispredict)
         tageTrainTraceRecord.taken := Mux(
-          doAlloc, t0_cfi.taken, t0_providerUpdateInc(i)(j))
+          doAlloc, t1_cfi.taken, t1_providerUpdateInc(i)(j))
         tageTrainTraceRecord.ctr := writeReq.bits.entry(j).ctr
         tageTrainTraceRecord.valid := writeReq.bits.entry(j).valid
         tageTrainTraceRecord.u := writeReq.bits.u(j)
@@ -704,48 +759,48 @@ Train Stage
       }
     }
 
-    XSPerfAccumulate("tage_train", t0_valid)
-    XSPerfAccumulate("tage_train_cfi", t0_valid && t0_cfi.valid)
-    XSPerfAccumulate("tage_train_cond", t0_valid && t0_cfi.valid && t0_cfi.attribute.isConditional)
-    XSPerfAccumulate("tage_train_mispred", t0_valid && t0_cfi.valid && t0_cfi.mispredict)
-    XSPerfAccumulate("tage_provider_hit", Mux(t0_valid, PopCount(t0_tageMeta.provider.map(_.valid)), 0.U))
-    XSPerfAccumulate("tage_provider_longest", t0_valid && t0_providerIsLongest)
-    XSPerfAccumulate("tage_allocate_req", t0_valid && t0_needAllocate)
-    XSPerfAccumulate("tage_allocate_do", t0_valid && t0_needAllocate && t0_canAllocate)
-    val t0_providerUpdateNeedFlat =
-      t0_providerUpdateNeed.flatMap(v => (0 until TageNways).map(v(_)))
-    val t0_providerUpdateUsefulFlat =
-      t0_providerUpdateUseful.flatMap(v => (0 until TageNways).map(v(_)))
-    val t0_hitBtbFlat = t0_hitBtbVec.flatMap { ways =>
+    XSPerfAccumulate("tage_train", t1_valid)
+    XSPerfAccumulate("tage_train_cfi", t1_valid && t1_cfi.valid)
+    XSPerfAccumulate("tage_train_cond", t1_valid && t1_cfi.valid && t1_cfi.attribute.isConditional)
+    XSPerfAccumulate("tage_train_mispred", t1_valid && t1_cfi.valid && t1_cfi.mispredict)
+    XSPerfAccumulate("tage_provider_hit", Mux(t1_valid, PopCount(t1_tageMeta.provider.map(_.valid)), 0.U))
+    XSPerfAccumulate("tage_provider_longest", t1_valid && t1_providerIsLongest)
+    XSPerfAccumulate("tage_allocate_req", t1_valid && t1_needAllocate)
+    XSPerfAccumulate("tage_allocate_do", t1_valid && t1_needAllocate && t1_canAllocate)
+    val t1_providerUpdateNeedFlat =
+      t1_providerUpdateNeed.flatMap(v => (0 until TageNways).map(v(_)))
+    val t1_providerUpdateUsefulFlat =
+      t1_providerUpdateUseful.flatMap(v => (0 until TageNways).map(v(_)))
+    val t1_hitBtbFlat = t1_hitBtbVec.flatMap { ways =>
       ways.flatMap { branches =>
         branches.indices.map(branches(_))
       }
     }
-    val t0_uCandidateProvider = t0_providerUpdateInfo.flatMap { ways =>
+    val t1_uCandidateProvider = t1_providerUpdateInfo.flatMap { ways =>
       ways.flatMap { info => info._6.indices.map(k => info._6(k)) }
     }
-    val t0_uCandidateBtbCond = t0_providerUpdateInfo.flatMap { ways =>
+    val t1_uCandidateBtbCond = t1_providerUpdateInfo.flatMap { ways =>
       ways.flatMap { info => info._7.indices.map(k => info._7(k)) }
     }
-    val t0_uCandidatePosition = t0_providerUpdateInfo.flatMap { ways =>
+    val t1_uCandidatePosition = t1_providerUpdateInfo.flatMap { ways =>
       ways.flatMap { info => info._8.indices.map(k => info._8(k)) }
     }
-    val t0_uCandidateAltDiffers = t0_providerUpdateInfo.flatMap { ways =>
+    val t1_uCandidateAltDiffers = t1_providerUpdateInfo.flatMap { ways =>
       ways.flatMap { info => info._9.indices.map(k => info._9(k)) }
     }
-    val t0_uCandidateCorrect = t0_providerUpdateInfo.flatMap { ways =>
+    val t1_uCandidateCorrect = t1_providerUpdateInfo.flatMap { ways =>
       ways.flatMap { info => info._10.indices.map(k => info._10(k)) }
     }
-    val t0_uCandidateNotSaturated = t0_providerUpdateInfo.flatMap { ways =>
+    val t1_uCandidateNotSaturated = t1_providerUpdateInfo.flatMap { ways =>
       ways.flatMap { info => info._11.indices.map(k => info._11(k)) }
     }
-    XSPerfAccumulate("tage_provider_ctr_update", Mux(t0_valid, PopCount(t0_providerUpdateNeedFlat), 0.U))
-    XSPerfAccumulate("tage_provider_u_update", Mux(t0_valid, PopCount(t0_providerUpdateUsefulFlat), 0.U))
-    XSPerfAccumulate("tage_provider_hit_entries", Mux(t0_valid, PopCount(t0_hitBtbFlat), 0.U))
-    XSPerfAccumulate("tage_u_candidate_provider", Mux(t0_valid, PopCount(t0_uCandidateProvider), 0.U))
-    XSPerfAccumulate("tage_u_candidate_btb_cond", Mux(t0_valid, PopCount(t0_uCandidateBtbCond), 0.U))
-    XSPerfAccumulate("tage_u_candidate_position", Mux(t0_valid, PopCount(t0_uCandidatePosition), 0.U))
-    XSPerfAccumulate("tage_u_candidate_alt_differs", Mux(t0_valid, PopCount(t0_uCandidateAltDiffers), 0.U))
-    XSPerfAccumulate("tage_u_candidate_correct", Mux(t0_valid, PopCount(t0_uCandidateCorrect), 0.U))
-    XSPerfAccumulate("tage_u_candidate_not_saturated", Mux(t0_valid, PopCount(t0_uCandidateNotSaturated), 0.U))
+    XSPerfAccumulate("tage_provider_ctr_update", Mux(t1_valid, PopCount(t1_providerUpdateNeedFlat), 0.U))
+    XSPerfAccumulate("tage_provider_u_update", Mux(t1_valid, PopCount(t1_providerUpdateUsefulFlat), 0.U))
+    XSPerfAccumulate("tage_provider_hit_entries", Mux(t1_valid, PopCount(t1_hitBtbFlat), 0.U))
+    XSPerfAccumulate("tage_u_candidate_provider", Mux(t1_valid, PopCount(t1_uCandidateProvider), 0.U))
+    XSPerfAccumulate("tage_u_candidate_btb_cond", Mux(t1_valid, PopCount(t1_uCandidateBtbCond), 0.U))
+    XSPerfAccumulate("tage_u_candidate_position", Mux(t1_valid, PopCount(t1_uCandidatePosition), 0.U))
+    XSPerfAccumulate("tage_u_candidate_alt_differs", Mux(t1_valid, PopCount(t1_uCandidateAltDiffers), 0.U))
+    XSPerfAccumulate("tage_u_candidate_correct", Mux(t1_valid, PopCount(t1_uCandidateCorrect), 0.U))
+    XSPerfAccumulate("tage_u_candidate_not_saturated", Mux(t1_valid, PopCount(t1_uCandidateNotSaturated), 0.U))
 }

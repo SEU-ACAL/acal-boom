@@ -7,7 +7,7 @@ import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tilelink._
 
 import boom.fdip.common._
-import boom.fdip.util.{BoomCoreStringPrefix}
+import boom.fdip.util.{BoomCoreStringPrefix, FoldedSyncReadMem}
 import boom.fdip.ifu._
 import boom.fdip.ifu.bpd._
 import boom.perf._
@@ -70,7 +70,8 @@ with L1BTBHelper{
 
 
 	val btb      = Seq.fill(nWays) {SyncReadMem(nSets, new BTBEntry(offsetSz, tagSz))}
-	val counters = Seq.fill(nWays) {SyncReadMem(nSets, UInt(2.W))}
+	val counters = Module(new FoldedSyncReadMem(UInt(2.W), nSets,
+		fold = params.counterSRAMFold, way = nWays))
 	// Validity is kept in resettable metadata registers. The BTB entry SRAMs
 	// themselves are not synchronously cleared, so a tag read is never exposed
 	// until its corresponding valid bit has been set by an entry write.
@@ -94,7 +95,9 @@ with L1BTBHelper{
 	val s2_pc 	= RegNext(s1_pc)
 
 	val s1_req_rbtb  = WireInit(VecInit(btb.map {entry => entry.read(s0_idx , s0_valid) }))
-	val s1_req_rcnt = WireInit(VecInit(counters.map {entry => entry.read(s0_idx , s0_valid) }))
+	counters.io.ren := s0_valid
+	counters.io.raddr := s0_idx
+	val s1_req_rcnt = counters.io.rdata
 	val s1_req_valid = RegNext(VecInit(entryValid.map(way => way(s0_idx(log2Ceil(nSets)-1, 0)))))
 	val s1_req_tag   = WireInit(s1_idx >> log2Ceil(nSets))
 
@@ -242,6 +245,10 @@ with L1BTBHelper{
 		Mux(bypassHits.asUInt.orR, bypassCtr, t1_meta(w).bits.ctr)
 	})
 	dontTouch(t1_updateCtr)
+	counters.io.wen := t1_needUpdateCtr.asUInt.orR
+	counters.io.waddr := t1_idx
+	counters.io.wdata := t1_updateCtr
+	counters.io.wmask := t1_needUpdateCtr
 	for (w <- 0 until nWays) {
 		t1_needUpdateCtr(w) := t1_valid && (t1_cfiHits(w) || t1_priorHits(w)) && t1_meta(w).bits.attribute.isConditional ||
 			t1_needUpdateEntry && t1_updateEntryWay === w.U
@@ -256,9 +263,6 @@ with L1BTBHelper{
 		when (t1_needUpdateEntry && t1_updateEntryWay === w.U) {
 			btb(w).write(t1_idx, t1_newEntry)
 			entryValid(w)(t1_idx(log2Ceil(nSets)-1, 0)) := true.B
-		}
-		when( t1_needUpdateCtr(w)) {
-			counters(w).write(t1_idx, t1_updateCtr(w))
 		}
 
 		val trainTraceRecord = Wire(new L1BtbTrainTrace)

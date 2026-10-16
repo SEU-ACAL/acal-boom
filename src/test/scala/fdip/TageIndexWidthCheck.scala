@@ -43,7 +43,7 @@ object TageIndexWidthCheck {
       val response = Output(Vec(checkedRows.size, Vec(TageNways, new TageTableReadResp)))
       val providerCtr = Output(UInt(3.W))
     })
-    probe.providerCtr := t0_providerCtr(0)
+    probe.providerCtr := t1_providerCtr(0)
     for ((nRows, i) <- checkedRows.zipWithIndex) {
       val table = Module(new TageTable(nRows, 10, 4, params.uBitPeriod))
       require(table.io.readReq.head.bits.setIdx.getWidth == log2Ceil(nRows))
@@ -123,24 +123,34 @@ object TageIndexWidthCheck {
       train.tageMeta.provider_wayMask(0).poke(1 << way)
       train.tageMeta.provider_ctr(0).poke(4)
     }
+    def latch(): Unit = {
+      d.clock.step()
+      d.io.train.valid.poke(false)
+    }
     for ((provider, indexes) <- Seq(2 -> Seq(226, 738), 3 -> Seq(226, 738, 1762))) {
       zeroInputs(d.io)
       d.reset.poke(true); d.clock.step(2); d.reset.poke(false)
       d.clock.step(checkedRows.max + 2)
       for (index <- indexes) {
-        setup(index, provider = provider)
+        setup(index, provider = provider); latch()
         d.probe.providerCtr.expect(4); d.clock.step()
       }
+      // Each captured probe is also a real training request and commits once.
       for (index <- indexes) {
-        setup(index, provider = provider); d.probe.providerCtr.expect(5)
+        setup(index, provider = provider); latch()
+        d.probe.providerCtr.expect(5)
+        d.clock.step()
       }
-      setup(indexes.last, provider = provider); d.clock.step()
-      d.probe.providerCtr.expect(6)
+      setup(indexes.last, provider = provider); latch()
+      d.probe.providerCtr.expect(6); d.clock.step()
       for (index <- indexes.init) {
-        setup(index, provider = provider); d.probe.providerCtr.expect(5)
+        setup(index, provider = provider); latch()
+        d.probe.providerCtr.expect(6); d.clock.step()
       }
-      setup(indexes.last, way = 1, provider = provider); d.probe.providerCtr.expect(4)
-      setup(indexes.last, provider = 1); d.probe.providerCtr.expect(4)
+      setup(indexes.last, way = 1, provider = provider); latch()
+      d.probe.providerCtr.expect(4); d.clock.step()
+      setup(indexes.last, provider = 1); latch()
+      d.probe.providerCtr.expect(4); d.clock.step()
     }
     println("PASS: per-table 9/10/11-bit SRAM indexes and full-index bypass identity")
   }

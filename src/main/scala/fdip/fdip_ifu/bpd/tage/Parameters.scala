@@ -15,9 +15,14 @@ case class BoomTageParams(
   tagBits: Int = 10,
   nWays: Int = 2,
   useAltOnNaWidth: Int = 5,
-  writeBypassEntries: Int = 4
+  writeBypassEntries: Int = 4,
+  usefulSRAMFold: Int = 8
 ) {
   require(writeBypassEntries > 0, "TAGE write bypass must retain at least one write event")
+  require(usefulSRAMFold > 0 && isPow2(usefulSRAMFold),
+    "TAGE useful SRAM fold must be a power of two")
+  require(tableInfo.forall(_._1 % usefulSRAMFold == 0),
+    "TAGE row counts must be divisible by the useful SRAM fold")
 }
 
 trait HasTageParameters extends boom.fdip.ifu.bpd.HasBpdParameters {
