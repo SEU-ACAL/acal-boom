@@ -395,10 +395,75 @@ Train Stage
   }
   val t0_hashIdx = VecInit(t0_hash.map(_._1))
   val t0_hashTag = VecInit(t0_hash.map(_._2))
-  // FIFO of write events; entry 0 is newest and includes all concurrent tables.
+  // Physical slots retain write events; only the next-write pointer advances.
   val ctrWriteBypass = RegInit(VecInit(Seq.fill(params.writeBypassEntries)(
     0.U.asTypeOf(new TageWriteBypass))))
+  val bypassWritePtr = RegInit(0.U((log2Ceil(params.writeBypassEntries) max 1).W))
+  val bypassWriteSlotOH = UIntToOH(bypassWritePtr, params.writeBypassEntries)
 
+  // Compare physical slots in parallel, then prioritize matches by event age.
+  def newestBypassHit(hits: Vec[Bool]): UInt = {
+    val choices = (0 until params.writeBypassEntries).map { next =>
+      val order = (1 to params.writeBypassEntries).map { age =>
+        (next + params.writeBypassEntries - age) % params.writeBypassEntries
+      }
+      val selected = PriorityEncoderOH(VecInit(order.map(hits(_))).asUInt)
+      VecInit((0 until params.writeBypassEntries).map { slot =>
+        selected(order.indexOf(slot))
+      }).asUInt
+    }
+    Mux1H(bypassWriteSlotOH, choices)
+  }
+
+  class TrainProviderInfo extends Bundle {
+    val tableOH = UInt(tageNTables.W)
+    val wayMask = UInt(TageNways.W)
+    val btbCondHit = Bool()
+    val normalEligible = Bool()
+    val endCfiEligible = Bool()
+    val usefulPositionEligible = Bool()
+    val usefulAltEligible = Bool()
+    val usefulCorrectEligible = Bool()
+    val altOnNaIdx = UInt(UseAltOnNaIdxWidth.W)
+    val incUseAltOnNa = Bool()
+    val decUseAltOnNa = Bool()
+  }
+  val t0_providerInfo = VecInit(t0_tageMeta.provider.zip(t0_btbMeta).zipWithIndex.map {
+    case ((provider, btb), idx) =>
+      val info = Wire(new TrainProviderInfo)
+      val normalPosition = !t0_cfi.valid || btb.bits.position < t0_cfi.position
+      val endCfiPosition = t0_cfi.valid && t0_cfi.attribute.isConditional &&
+        t0_cfi.position === btb.bits.position
+      val btbCondHit = btb.valid && btb.bits.hit && btb.bits.attribute.isConditional &&
+        btb.bits.position >= t0_instOffset
+      info.tableOH := Mux(provider.valid, UIntToOH(provider.bits, tageNTables), 0.U)
+      info.wayMask := t0_tageMeta.provider_wayMask(idx)
+      info.btbCondHit := btbCondHit
+      info.normalEligible := btbCondHit && normalPosition
+      info.endCfiEligible := btbCondHit && endCfiPosition
+      info.usefulPositionEligible := btbCondHit && (normalPosition || endCfiPosition)
+      info.usefulAltEligible := info.usefulPositionEligible && t0_tageMeta.alt_differs(idx)
+      info.usefulCorrectEligible := info.usefulAltEligible && Mux(endCfiPosition,
+        t0_tageMeta.provider_ctr(idx)(2) === t0_cfi.taken,
+        !t0_tageMeta.provider_ctr(idx)(2))
+
+      // Preserve useAltOnNa's original qualification, independent of BTB hit/type.
+      val altNeedUpdate = provider.valid &&
+        (t0_tageMeta.provider_ctr(idx) === 3.U || t0_tageMeta.provider_ctr(idx) === 4.U) &&
+        t0_tageMeta.alt_differs(idx)
+      val providerNormal = provider.valid && btb.valid &&
+        btb.bits.position >= t0_instOffset && normalPosition
+      val providerIsCfi = provider.valid && btb.valid && t0_cfi.valid &&
+        btb.bits.position === t0_cfi.position
+      info.altOnNaIdx := Cat(provider.bits, t0_tageMeta.altConf(idx))
+      info.incUseAltOnNa := altNeedUpdate &&
+        (providerNormal && t0_tageMeta.provider_ctr(idx)(2) =/= 0.U ||
+          providerIsCfi && t0_tageMeta.provider_ctr(idx)(2) =/= t0_cfi.taken)
+      info.decUseAltOnNa := altNeedUpdate &&
+        (providerNormal && t0_tageMeta.provider_ctr(idx)(2) === 0.U ||
+          providerIsCfi && t0_tageMeta.provider_ctr(idx)(2) === t0_cfi.taken)
+      info
+  })
   /*
   mispred的项: 首先看是否hitBTB，如果hit 并且有provider
     1. 如果provider是最长的，那么不需要allocate
@@ -470,6 +535,7 @@ Train Stage
   val t1_hashTag = RegEnable(t0_hashTag, t0_valid)
   val t1_providerIdx = RegEnable(t0_providerIdx, t0_valid)
   val t1_providerTag = RegEnable(t0_providerTag, t0_valid)
+  val t1_providerInfo = RegEnable(t0_providerInfo, t0_valid)
   val t1_needAllocate = RegEnable(t0_needAllocate, t0_valid)
   val t1_canAllocate = RegEnable(t0_canAllocate, t0_valid)
   val t1_allocateTableIdx = RegEnable(t0_allocateTableIdx, t0_valid)
@@ -478,56 +544,49 @@ Train Stage
   val t1_mispredHasProvider = RegEnable(t0_mispredHasProvider, t0_valid)
   val t1_mispredHitTableMeta = RegEnable(t0_mispredHitTableMeta, t0_valid)
   val t1_providerIsLongest = RegEnable(t0_providerIsLongest, t0_valid)
+  val t1_allocTableOH = RegEnable(
+    Mux(t0_needAllocate && t0_canAllocate,
+      UIntToOH(t0_allocateTableIdx, tageNTables), 0.U(tageNTables.W)), t0_valid)
   val t1_instOffset = t1_pc(log2Ceil(fetchBytes)-1, 1)
 
   val t1_providerState = t1_tageMeta.provider.zip(t1_btbMeta).zipWithIndex.map {
     case ((provider, btb), idx) =>
-      val tableIdx = provider.bits
-      val providerWayMask = t1_tageMeta.provider_wayMask(idx)
+      val tableOH = t1_providerInfo(idx).tableOH
+      val providerWayMask = t1_providerInfo(idx).wayMask
       val bypassWayHits = ctrWriteBypass.map { entry =>
         VecInit((0 until TageNways).map { way =>
-          // Zero-extend per-table addresses before dynamic table selection.
-          val bypassIdx = VecInit(entry.idx.map(_(way)))(tableIdx)
-          provider.valid && providerWayMask(way) && entry.valid(tableIdx)(way) &&
+          val bypassIdx = Mux1H(tableOH, (0 until tageNTables).map(t => entry.idx(t)(way)))
+          val bypassTag = Mux1H(tableOH, (0 until tageNTables).map(t => entry.tag(t)(way)))
+          val bypassValid = Mux1H(tableOH, (0 until tageNTables).map(t => entry.valid(t)(way)))
+          provider.valid && providerWayMask(way) && bypassValid &&
             bypassIdx === t1_providerIdx(idx) &&
-            entry.tag(tableIdx)(way) === t1_providerTag(idx)
+            bypassTag === t1_providerTag(idx)
         })
       }
-      val altOnNaIdx = Cat(tableIdx, t1_tageMeta.altConf(idx))
-      val altNeedUpdate = provider.valid && (t1_tageMeta.provider_ctr(idx) ===3.U || t1_tageMeta.provider_ctr(idx) ===4.U) &&
-      t1_tageMeta.alt_differs(idx)
-      /*
-      1. 如果provider的position小于t0 cfi 且t0 taken 此时provider一定正确
-
-      */
-      val t1_taken = t1_cfi.taken
-      val providerNormal =
-        provider.valid &&
-        btb.valid &&
-        btb.bits.position >= t1_instOffset &&
-        (!t1_cfi.valid || btb.bits.position < t1_cfi.position)
-      val providerIsCfi = provider.valid && btb.valid && btb.bits.position === t1_cfi.position && t1_cfi.valid
-
-      val incUseAltOnNa = altNeedUpdate && t1_tageMeta.alt_differs(idx) && (providerNormal && t1_tageMeta.provider_ctr(idx)(2) =/= 0.U ||
-        providerIsCfi && t1_tageMeta.provider_ctr(idx)(2)=/=t1_taken)
-
-      val decUseAltOnNa = altNeedUpdate && (providerNormal && t1_tageMeta.provider_ctr(idx)(2) === 0.U ||
-        providerIsCfi && t1_tageMeta.provider_ctr(idx)(2)===t1_taken)
+      val altOnNaIdx = t1_providerInfo(idx).altOnNaIdx
+      val incUseAltOnNa = t1_providerInfo(idx).incUseAltOnNa
+      val decUseAltOnNa = t1_providerInfo(idx).decUseAltOnNa
 
       val bypassHits = VecInit(bypassWayHits.map(_.reduce(_ || _)))
       val bypassCtrByEntry = ctrWriteBypass.zip(bypassWayHits).map { case (entry, entryWayHit) =>
-        Mux1H(entryWayHit, VecInit((0 until TageNways).map(way => entry.ctr(tableIdx)(way))))
+        Mux1H(entryWayHit, (0 until TageNways).map { way =>
+          Mux1H(tableOH, (0 until tageNTables).map(t => entry.ctr(t)(way)))
+        })
       }
       // Counter-only writes must not hide an older useful-counter write.
       val bypassUWayHits = ctrWriteBypass.zip(bypassWayHits).map { case (entry, entryWayHit) =>
-        VecInit((0 until TageNways).map(way => entryWayHit(way) && entry.uValid(tableIdx)(way)))
+        VecInit((0 until TageNways).map { way =>
+          entryWayHit(way) && Mux1H(tableOH, (0 until tageNTables).map(t => entry.uValid(t)(way)))
+        })
       }
       val bypassUHits = VecInit(bypassUWayHits.map(_.reduce(_ || _)))
       val bypassUByEntry = ctrWriteBypass.zip(bypassUWayHits).map { case (entry, entryWayHit) =>
-        Mux1H(entryWayHit, VecInit((0 until TageNways).map(way => entry.u(tableIdx)(way))))
+        Mux1H(entryWayHit, (0 until TageNways).map { way =>
+          Mux1H(tableOH, (0 until tageNTables).map(t => entry.u(t)(way)))
+        })
       }
-      val bypassCtr = Mux1H(PriorityEncoderOH(bypassHits), bypassCtrByEntry)
-      val bypassU = Mux1H(PriorityEncoderOH(bypassUHits), bypassUByEntry)
+      val bypassCtr = Mux1H(newestBypassHit(bypassHits), bypassCtrByEntry)
+      val bypassU = Mux1H(newestBypassHit(bypassUHits), bypassUByEntry)
       (Mux(bypassHits.asUInt.orR, bypassCtr, t1_tageMeta.provider_ctr(idx)),
         Mux(bypassUHits.asUInt.orR, bypassU, t1_tageMeta.provider_u(idx)),altOnNaIdx, incUseAltOnNa, decUseAltOnNa)
   }
@@ -562,19 +621,10 @@ Train Stage
       val t1_wayInfo = (0 until TageNways).map{way =>
         val updateInfo = t1_tageMeta.provider.zip(t1_btbMeta).zipWithIndex.map{case((p,btb),idx)=>
 
-          val hitWay = t1_tageMeta.provider_wayMask(idx)(way)
-          val hasProvider = t1_valid && p.valid && p.bits === i.U && hitWay
-          // Entries before this request's start PC were not executed.
-          val btbCondHit = t1_valid && btb.valid && btb.bits.hit &&
-            btb.bits.attribute.isConditional && btb.bits.position >= t1_instOffset
-          // A normal update is for a conditional branch before the resolved CFI.
-          // If the block has no resolved CFI, every visible conditional branch is NT.
-          val normalPosition = !t1_cfi.valid || btb.bits.position < t1_cfi.position
-          val normalHit = hasProvider && btbCondHit && normalPosition
-          // The end-CFI update must refer to a real conditional BTB hit; comparing
-          // position alone can otherwise train an invalid way (position defaults 0).
-          val endCfiHit = hasProvider && btbCondHit && t1_cfi.valid &&
-            t1_cfi.attribute.isConditional && t1_cfi.position === btb.bits.position
+          val info = t1_providerInfo(idx)
+          val hasProvider = t1_valid && info.tableOH(i) && info.wayMask(way)
+          val normalHit = hasProvider && info.normalEligible
+          val endCfiHit = hasProvider && info.endCfiEligible
 
           val normalNeedUpdateCtr = normalHit && t1_providerCtr(idx) =/= 0.U
           val normalIncCtr = normalHit && !normalNeedUpdateCtr
@@ -589,15 +639,10 @@ Train Stage
           // Useful updates require a provider/BTB position match, disagreement
           // with the alternate predictor, a correct provider prediction, and U<3.
           val usefulProviderCandidate = hasProvider
-          val usefulBtbCandidate = usefulProviderCandidate && btbCondHit
-          val usefulPositionCandidate = usefulBtbCandidate && (normalPosition ||
-            (t1_cfi.valid && t1_cfi.attribute.isConditional &&
-              t1_cfi.position === btb.bits.position))
-          val usefulAltCandidate = usefulPositionCandidate && t1_tageMeta.alt_differs(idx)
-          val usefulCorrectCandidate = usefulAltCandidate && Mux(
-            endCfiHit,
-            t1_tageMeta.provider_ctr(idx)(2) === t1_cfi.taken,
-            !t1_tageMeta.provider_ctr(idx)(2))
+          val usefulBtbCandidate = hasProvider && info.btbCondHit
+          val usefulPositionCandidate = hasProvider && info.usefulPositionEligible
+          val usefulAltCandidate = hasProvider && info.usefulAltEligible
+          val usefulCorrectCandidate = hasProvider && info.usefulCorrectEligible
           val usefulNotSaturatedCandidate = usefulCorrectCandidate &&
             t1_providerU(idx) =/= 3.U
           val normalNeedUpdateUseful = usefulNotSaturatedCandidate && normalHit
@@ -642,8 +687,7 @@ Train Stage
       VecInit(ways.map(_._5))
     }
     for (i <- 0 until tageNTables) {
-      val allocTable = t1_needAllocate && t1_canAllocate &&
-        t1_allocateTableIdx === i.U
+      val allocTable = t1_allocTableOH(i)
       val writeWayMask = VecInit((0 until TageNways).map { way =>
         val doAlloc = allocTable && t1_allocateWayMask(way)
         val doUpdate = t1_providerUpdateNeed(i)(way) ||
@@ -726,35 +770,41 @@ Train Stage
       }
     }
 
-    // Keep cached U values coherent with periodic SRAM clears, including shifts.
-    val clearedWriteBypass = WireInit(ctrWriteBypass)
+    // Aging updates physical slots in place, even when there is no write event.
     for (entry <- 0 until params.writeBypassEntries;
          i <- 0 until tageNTables; j <- 0 until TageNways) {
       when(tables(i).io.clearUseful.valid && ctrWriteBypass(entry).valid(i)(j) &&
         ctrWriteBypass(entry).idx(i)(j) === tables(i).io.clearUseful.bits) {
-        clearedWriteBypass(entry).uValid(i)(j) := true.B
-        clearedWriteBypass(entry).u(i)(j) := 0.U
+        ctrWriteBypass(entry).uValid(i)(j) := true.B
+        ctrWriteBypass(entry).u(i)(j) := 0.U
       }
     }
-    ctrWriteBypass := clearedWriteBypass
     val ctrWrites = VecInit(tables.map(_.io.writeEntryAccepted.asUInt.orR))
-    when (ctrWrites.asUInt.orR) {
-      for (entry <- 1 until params.writeBypassEntries) {
-        ctrWriteBypass(entry) := clearedWriteBypass(entry - 1)
-      }
+    val bypassAnyWrite = ctrWrites.asUInt.orR
+    when (bypassAnyWrite) {
+      bypassWritePtr := (if (params.writeBypassEntries == 1) 0.U
+        else WrapInc(bypassWritePtr, params.writeBypassEntries))
+    }
+    for (slot <- 0 until params.writeBypassEntries) {
       for (i <- 0 until tageNTables) {
         val writeReq = tables(i).io.writeReq.bits
         for (j <- 0 until TageNways) {
+          val accepted = tables(i).io.writeEntryAccepted(j)
           val clearThisRow = tables(i).io.clearUseful.valid &&
             writeReq.setIdx === tables(i).io.clearUseful.bits
-          ctrWriteBypass(0).valid(i)(j) :=
-            tables(i).io.writeEntryAccepted(j)
-          ctrWriteBypass(0).idx(i)(j) := writeReq.setIdx
-          ctrWriteBypass(0).tag(i)(j) := writeReq.entry(j).tag
-          ctrWriteBypass(0).ctr(i)(j) := writeReq.entry(j).ctr
-          ctrWriteBypass(0).uValid(i)(j) := tables(i).io.writeUsefulAccepted(j) ||
-            (tables(i).io.writeEntryAccepted(j) && clearThisRow)
-          ctrWriteBypass(0).u(i)(j) := Mux(clearThisRow, 0.U, writeReq.u(j))
+          // Retire every old valid bit in the overwritten event slot.
+          when(bypassWriteSlotOH(slot) && bypassAnyWrite) {
+            ctrWriteBypass(slot).valid(i)(j) := accepted
+            ctrWriteBypass(slot).uValid(i)(j) := tables(i).io.writeUsefulAccepted(j) ||
+              (accepted && clearThisRow)
+          }
+          // Payload enables depend only on this table/way's accepted write.
+          when(bypassWriteSlotOH(slot) && accepted) {
+            ctrWriteBypass(slot).idx(i)(j) := writeReq.setIdx
+            ctrWriteBypass(slot).tag(i)(j) := writeReq.entry(j).tag
+            ctrWriteBypass(slot).ctr(i)(j) := writeReq.entry(j).ctr
+            ctrWriteBypass(slot).u(i)(j) := Mux(clearThisRow, 0.U, writeReq.u(j))
+          }
         }
       }
     }

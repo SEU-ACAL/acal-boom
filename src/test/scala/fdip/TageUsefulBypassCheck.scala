@@ -10,12 +10,15 @@ import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tilelink._
 import boom.fdip.common.{BoomCoreParams, BoomTileParams}
 import boom.fdip.ifu.BranchAttribute
+import boom.fdip.ifu.bpd.BoomBpdParams
 
 /** Run with: sbt 'boom/Test/runMain boom.fdip.ifu.bpd.tage.TageUsefulBypassCheck'. */
 object TageUsefulBypassCheck {
+  private val bypassEntries = sys.props.get("tage.bypassEntries").map(_.toInt).getOrElse(4)
   private val baseParameters = Parameters.empty.alterPartial {
     case TileKey => BoomTileParams(core = BoomCoreParams(fetchWidth = 8,
-      globalHistoryLength = 119))
+      globalHistoryLength = 119,
+      bpd = BoomBpdParams(tage = BoomTageParams(writeBypassEntries = bypassEntries))))
   }
   private class AddressWidths(implicit p: Parameters) extends LazyModule {
     val visibility = TLEphemeralNode()
@@ -44,6 +47,7 @@ object TageUsefulBypassCheck {
       val u = Output(Vec(TageNways, UInt(2.W)))
       val clear = Output(Valid(UInt(10.W)))
       val allocateWay = Output(UInt(TageNways.W))
+      val nextSlot = Output(UInt((log2Ceil(params.writeBypassEntries) max 1).W))
     })
     probe.providerU := VecInit(t1_providerU.take(2))
     probe.providerCtr := t1_providerCtr(0)
@@ -56,6 +60,122 @@ object TageUsefulBypassCheck {
     probe.u := tables.head.io.writeReq.bits.u
     probe.clear := tables.head.io.clearUseful
     probe.allocateWay := t1_allocateWayMask
+    probe.nextSlot := bypassWritePtr
+
+    // Independent shift-FIFO reference checks event retention, wraparound,
+    // per-way invalidation, and aging against the physical ring each cycle.
+    val reference = RegInit(VecInit(Seq.fill(params.writeBypassEntries)(
+      0.U.asTypeOf(new TageWriteBypass))))
+    val aged = WireInit(reference)
+    for (event <- 0 until params.writeBypassEntries;
+         table <- 0 until TageTables; way <- 0 until TageNways) {
+      when(tables(table).io.clearUseful.valid && reference(event).valid(table)(way) &&
+        reference(event).idx(table)(way) === tables(table).io.clearUseful.bits) {
+        aged(event).uValid(table)(way) := true.B
+        aged(event).u(table)(way) := 0.U
+      }
+    }
+    reference := aged
+    when(VecInit(tables.map(_.io.writeEntryAccepted.asUInt.orR)).asUInt.orR) {
+      for (event <- 1 until params.writeBypassEntries) {
+        reference(event) := aged(event - 1)
+      }
+      for (table <- 0 until TageTables; way <- 0 until TageNways) {
+        val req = tables(table).io.writeReq.bits
+        val accepted = tables(table).io.writeEntryAccepted(way)
+        val clear = tables(table).io.clearUseful.valid &&
+          req.setIdx === tables(table).io.clearUseful.bits
+        reference(0).valid(table)(way) := accepted
+        reference(0).idx(table)(way) := req.setIdx
+        reference(0).tag(table)(way) := req.entry(way).tag
+        reference(0).ctr(table)(way) := req.entry(way).ctr
+        reference(0).uValid(table)(way) := tables(table).io.writeUsefulAccepted(way) ||
+          (accepted && clear)
+        reference(0).u(table)(way) := Mux(clear, 0.U, req.u(way))
+      }
+    }
+    for (next <- 0 until params.writeBypassEntries;
+         age <- 0 until params.writeBypassEntries;
+         table <- 0 until TageTables; way <- 0 until TageNways) {
+      val physical = (next + params.writeBypassEntries - 1 - age) % params.writeBypassEntries
+      val actual = ctrWriteBypass(physical)
+      val expected = reference(age)
+      when(bypassWritePtr === next.U) {
+        assert(actual.valid(table)(way) === expected.valid(table)(way))
+        when(expected.valid(table)(way)) {
+          assert(actual.idx(table)(way) === expected.idx(table)(way))
+          assert(actual.tag(table)(way) === expected.tag(table)(way))
+          assert(actual.ctr(table)(way) === expected.ctr(table)(way))
+          assert(actual.uValid(table)(way) === expected.uValid(table)(way))
+          when(expected.uValid(table)(way)) {
+            assert(actual.u(table)(way) === expected.u(table)(way))
+          }
+        }
+      }
+    }
+    // Check moved qualifiers against the original T1 expressions.
+    for (idx <- t1_providerInfo.indices) {
+      val provider = t1_tageMeta.provider(idx)
+      val btb = t1_btbMeta(idx)
+      val info = t1_providerInfo(idx)
+      val normal = !t1_cfi.valid || btb.bits.position < t1_cfi.position
+      val endCfi = t1_cfi.valid && t1_cfi.attribute.isConditional &&
+        t1_cfi.position === btb.bits.position
+      val btbCond = btb.valid && btb.bits.hit && btb.bits.attribute.isConditional &&
+        btb.bits.position >= t1_instOffset
+      val wayHits = reference.map { event =>
+        VecInit((0 until TageNways).map { way =>
+          provider.valid && t1_tageMeta.provider_wayMask(idx)(way) &&
+            event.valid(provider.bits)(way) &&
+            VecInit(event.idx.map(_(way)))(provider.bits) === t1_providerIdx(idx) &&
+            event.tag(provider.bits)(way) === t1_providerTag(idx)
+        })
+      }
+      val hits = VecInit(wayHits.map(_.asUInt.orR))
+      val ctrValues = reference.zip(wayHits).map { case (event, hit) =>
+        Mux1H(hit, (0 until TageNways).map(way => event.ctr(provider.bits)(way)))
+      }
+      val uWayHits = reference.zip(wayHits).map { case (event, hit) =>
+        VecInit((0 until TageNways).map(way => hit(way) && event.uValid(provider.bits)(way)))
+      }
+      val uHits = VecInit(uWayHits.map(_.asUInt.orR))
+      val uValues = reference.zip(uWayHits).map { case (event, hit) =>
+        Mux1H(hit, (0 until TageNways).map(way => event.u(provider.bits)(way)))
+      }
+      when(t1_valid) {
+        assert(t1_providerCtr(idx) === Mux(hits.asUInt.orR,
+          Mux1H(PriorityEncoderOH(hits), ctrValues), t1_tageMeta.provider_ctr(idx)))
+        assert(t1_providerU(idx) === Mux(uHits.asUInt.orR,
+          Mux1H(PriorityEncoderOH(uHits), uValues), t1_tageMeta.provider_u(idx)))
+        assert(info.tableOH === Mux(provider.valid, UIntToOH(provider.bits, TageTables), 0.U))
+        assert(info.wayMask === t1_tageMeta.provider_wayMask(idx))
+        assert(info.btbCondHit === btbCond)
+        assert(info.normalEligible === (btbCond && normal))
+        assert(info.endCfiEligible === (btbCond && endCfi))
+        assert(info.usefulPositionEligible === (btbCond && (normal || endCfi)))
+        assert(info.usefulAltEligible === (btbCond && (normal || endCfi) &&
+          t1_tageMeta.alt_differs(idx)))
+        assert(info.usefulCorrectEligible === (btbCond && (normal || endCfi) &&
+          t1_tageMeta.alt_differs(idx) && Mux(endCfi,
+            t1_tageMeta.provider_ctr(idx)(2) === t1_cfi.taken,
+            !t1_tageMeta.provider_ctr(idx)(2))))
+        val altNeed = provider.valid && t1_tageMeta.alt_differs(idx) &&
+          (t1_tageMeta.provider_ctr(idx) === 3.U || t1_tageMeta.provider_ctr(idx) === 4.U)
+        val providerNormal = provider.valid && btb.valid &&
+          btb.bits.position >= t1_instOffset && normal
+        val providerCfi = provider.valid && btb.valid && t1_cfi.valid &&
+          btb.bits.position === t1_cfi.position
+        assert(info.altOnNaIdx === Cat(provider.bits, t1_tageMeta.altConf(idx)))
+        assert(info.incUseAltOnNa === (altNeed &&
+          (providerNormal && t1_tageMeta.provider_ctr(idx)(2) =/= 0.U ||
+            providerCfi && t1_tageMeta.provider_ctr(idx)(2) =/= t1_cfi.taken)))
+        assert(info.decUseAltOnNa === (altNeed &&
+          (providerNormal && t1_tageMeta.provider_ctr(idx)(2) === 0.U ||
+            providerCfi && t1_tageMeta.provider_ctr(idx)(2) === t1_cfi.taken)))
+        assert(t1_allocTableOH === Mux(t1_needAllocate && t1_canAllocate,
+          UIntToOH(t1_allocateTableIdx, TageTables), 0.U))
+      }
+    }
   }
 
   private def zeroInputs(data: Data): Unit = data match {
@@ -299,6 +419,54 @@ object TageUsefulBypassCheck {
     d.probe.usefulWrite(0).expect(false.B)
     d.clock.step(1024)
     setup(); update(0, 1, Some(0))
-    println("PASS: TAGE T0/T1 latency, consecutive updates, bubbles, request identity, reset, U accumulation/saturation, counter-only writes, ways, allocation, parallel writes, aging and rejected writes")
+    // Alternate tables and ways for more than two full ring revolutions.
+    resetPredictor()
+    for (event <- 0 until (bypassEntries * 2 + 3)) {
+      setup(pc = BigInt("80000000", 16) + event * 16, way = event % 2, useful = false)
+      d.io.train.bits.tageMeta.provider(0).bits.poke(event % d.TageTables)
+      latch(); d.clock.step()
+      d.probe.nextSlot.expect((event + 1) % bypassEntries)
+      d.clock.step(2)
+      d.probe.nextSlot.expect((event + 1) % bypassEntries)
+    }
+    // Saturated no-write requests, like bubbles, must retain all write events.
+    val beforeNoWrite = d.probe.nextSlot.peek().litValue
+    setup(pc = BigInt("80003000", 16), useful = false)
+    d.io.train.bits.tageMeta.provider_ctr(0).poke(7)
+    latch(); d.probe.entryWrite(0).expect(false.B); d.clock.step()
+    d.probe.nextSlot.expect(beforeNoWrite)
+
+    // Exercise moved qualifiers with independent metadata and bubbles. Distinct
+    // tables per BTB slot avoid ambiguous simultaneous updates to one entry.
+    resetPredictor()
+    val random = new scala.util.Random(0x54414745L)
+    for (cycle <- 0 until 512) {
+      zeroInputs(d.io)
+      d.io.train.valid.poke(random.nextInt(5) != 0)
+      val train = d.io.train.bits
+      train.startPc.poke(BigInt("80004000", 16) + (cycle % 16) * 16 + random.nextInt(8) * 2)
+      train.cfi.valid.poke(random.nextBoolean())
+      train.cfi.position.poke(random.nextInt(8))
+      train.cfi.taken.poke(random.nextBoolean())
+      train.cfi.attribute.branchType.poke(random.nextInt(4))
+      for (idx <- train.btbMeta.indices) {
+        val btb = train.btbMeta(idx)
+        btb.valid.poke(random.nextBoolean())
+        btb.bits.hit.poke(random.nextBoolean())
+        btb.bits.position.poke(idx * 2)
+        btb.bits.attribute.branchType.poke(random.nextInt(4))
+        train.tageMeta.provider(idx).valid.poke(random.nextBoolean())
+        train.tageMeta.provider(idx).bits.poke((cycle + idx) % d.TageTables)
+        train.tageMeta.provider_wayMask(idx).poke(1 << random.nextInt(d.TageNways))
+        train.tageMeta.provider_ctr(idx).poke(random.nextInt(8))
+        train.tageMeta.provider_u(idx).poke(random.nextInt(4))
+        train.tageMeta.alt_differs(idx).poke(random.nextBoolean())
+        train.tageMeta.altConf(idx).poke(random.nextBoolean())
+      }
+      d.clock.step()
+    }
+    d.io.train.valid.poke(false)
+    d.clock.step(2)
+    println(s"PASS: TAGE ring ($bypassEntries slots) versus shift-FIFO, T0 qualifiers (512 seeded cycles), T0/T1 latency, consecutive updates, bubbles, request identity, reset, U accumulation/saturation, counter-only writes, ways, allocation, parallel writes, aging and rejected writes")
   }
 }
