@@ -189,6 +189,21 @@ class TageBranchPredictor(implicit p: Parameters) extends TageModule()(p)
     (idx, tag)
   }
 
+  def compute_folded_tag_and_hash(unhashed_idx: UInt, folded: PhrFoldedHistories,
+                                  tagSz: Int, nRows: Int, histLength: Int) = {
+    val idx = (unhashed_idx ^ folded(histLength, log2Ceil(nRows)))(log2Ceil(nRows)-1, 0)
+    val tag = ((unhashed_idx >> log2Ceil(nRows)) ^ folded(histLength, tagSz) ^
+      Cat(folded(histLength, tagSz-1), 0.U(1.W)))(tagSz-1, 0)
+    (idx, tag)
+  }
+
+  def lookup_hash(unhashed_idx: UInt, hist: UInt, folded: PhrFoldedHistories, table: Int) = {
+    val (rows, length, tagWidth) = params.tableInfo(table)
+    if (bpdParameters.phr.useFoldedHistory)
+      compute_folded_tag_and_hash(unhashed_idx, folded, tagWidth, rows, length)
+    else compute_tag_and_hash(unhashed_idx, hist, tagWidth, rows, length)
+  }
+
   def inc_ctr(ctr: UInt, taken: Bool): UInt = {
     Mux(!taken, Mux(ctr === 0.U, 0.U, ctr - 1.U),
                 Mux(ctr === 7.U, 7.U, ctr + 1.U))
@@ -225,33 +240,27 @@ class TageBranchPredictor(implicit p: Parameters) extends TageModule()(p)
   }
 
 
+  val s0_hash = (0 until tageNTables).map(i => lookup_hash(s0_idx, io.s0_ghist, io.s0_foldedPhr, i))
   for(i <- 0 until tageNTables) {
     for(j <- 0 until TageNways) {
       tables(i).io.readReq(j).valid := s0_valid
-      tables(i).io.readReq(j).bits.setIdx := compute_tag_and_hash(s0_idx, io.s0_ghist, params.tableInfo(i)._3, params.tableInfo(i)._1, params.tableInfo(i)._2)._1
+      tables(i).io.readReq(j).bits.setIdx := s0_hash(i)._1
       tableResults(i)(j) := tables(i).io.readResp(j)
     }
 	}
 
   val s1_ghist = RegNext(io.s0_ghist)
+  // Match the SRAM request and PC/PHR pipeline, including bubbles and replay.
+  val s1_foldedPhr = RegNext(io.s0_foldedPhr)
+  val s1_hash = (0 until tageNTables).map(i => lookup_hash(s1_idx, s1_ghist, s1_foldedPhr, i))
 
 	val s1_tag = WireInit(VecInit(io.fromBtb.s1_position.map{btb=>
     VecInit((0 until tageNTables).map{idx=>
-    //TODO：优化这里的路径
-			val (hash_idx, hash_tag) = compute_tag_and_hash(s1_idx, s1_ghist, params.tableInfo(idx)._3, params.tableInfo(idx)._1, params.tableInfo(idx)._2)
-			hash_tag ^ btb
+      s1_hash(idx)._2 ^ btb
     })
 	}))
 
-  val s1_hashIdx = VecInit((0 until tageNTables).map { idx =>
-    compute_tag_and_hash(
-      s1_idx,
-      s1_ghist,
-      params.tableInfo(idx)._3,
-      params.tableInfo(idx)._1,
-      params.tableInfo(idx)._2
-    )._1
-  })
+  val s1_hashIdx = VecInit(s1_hash.map(_._1))
   // Each BTB slot has one lookup tag per history table. Compare the SRAM
   // response in S1, then register the hits alongside the entries for S2.
   val s1_hitMask = VecInit(s1_tag.map { tags =>
@@ -385,13 +394,7 @@ Train Stage
 
   val tageUBitPeriod = TageUsefulPeriod
   val t0_hash = (0 until tageNTables).map { tableIdx =>
-    compute_tag_and_hash(
-      t0_idx,
-      t0_ghist,
-      params.tableInfo(tableIdx)._3,
-      params.tableInfo(tableIdx)._1,
-      params.tableInfo(tableIdx)._2
-    )
+    lookup_hash(t0_idx, t0_ghist, io.train_foldedPhr, tableIdx)
   }
   val t0_hashIdx = VecInit(t0_hash.map(_._1))
   val t0_hashTag = VecInit(t0_hash.map(_._2))

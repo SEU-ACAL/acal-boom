@@ -28,6 +28,22 @@ class PhrMeta(implicit p: Parameters) extends PHRBundle()(p) with HasPhrParamete
   val phrLowBits = UInt(PHRHashHighWidth.W)
 
 }
+
+/** Deduplicated TAGE index/tag folds; no change to the FTQ checkpoint format. */
+class PhrFoldedHistories(implicit p: Parameters) extends PHRBundle()(p) with HasPhrParameters {
+  val folds = MixedVec(foldedHistoryInfos.map(info => UInt(info.foldedWidth.W)))
+  def apply(historyLength: Int, foldedWidth: Int): UInt = {
+    val index = foldedHistoryInfos.indexOf(FoldedHistoryInfo(historyLength, foldedWidth))
+    require(index >= 0, s"missing PHR fold ($historyLength, $foldedWidth)")
+    folds(index)
+  }
+}
+
+/** Oldest bits are shared by all fold widths of the same history length. */
+class PhrOldestBits(implicit p: Parameters) extends PHRBundle()(p) with HasPhrParameters {
+  val bits = MixedVec(foldedHistoryLengths.map(length => UInt((length min PHRShamt).W)))
+  def apply(historyLength: Int): UInt = bits(foldedHistoryLengths.indexOf(historyLength))
+}
 class PhrS1Train(implicit p: Parameters) extends PHRBundle()(p) with HasBpdParameters {
   val valid = Bool()
   val taken = Bool()

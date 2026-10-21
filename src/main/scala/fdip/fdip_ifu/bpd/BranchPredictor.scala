@@ -165,6 +165,8 @@ class BranchPredictor(implicit p: Parameters) extends BpdModule()(p)
   tage.io.s0_valid := bpdF0Valid
   tage.io.s0_pc    := bpdF0Pc
   tage.io.s0_ghist := s0_phr(globalHistoryLength-1,0)
+  tage.io.s0_foldedPhr := phr.io.s0_foldedPhr
+  tage.io.train_foldedPhr := phr.io.train_foldedPhr
   tage.io.train    := bpuTrain
   tage.io.fromBtb.results := btb.io.resp
   tage.io.fromBtb.s1_position := btb.io.s1_position

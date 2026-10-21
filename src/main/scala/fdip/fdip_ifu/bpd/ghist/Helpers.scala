@@ -60,8 +60,7 @@ trait PhrHelpers extends HasPhrParameters {
 
   /**
     * Compute the XOR-fold of the low `historyLength` bits into `foldedWidth`
-    * bits. This is the reference implementation used before incremental
-    * folded-history maintenance is added.
+    * bits. Also used for recovery and the training checkpoint read.
     */
   def computeFoldedHist(history: UInt, historyLength: Int, foldedWidth: Int): UInt = {
     require(historyLength > 0, "history length must be positive")
@@ -79,6 +78,48 @@ trait PhrHelpers extends HasPhrParameters {
     require(hashWidth > 0, "path hash must have a known width")
     bitsetsXor(foldedWidth,
       Seq((0 until hashWidth).map(i => (i % foldedWidth, hash(i)))))
+  }
+
+  /** Advance a fold of ((history << PHRShamt) XOR hash), truncated to length.
+    * oldest(0) is history(length - min(length, PHRShamt)).
+    */
+  def updateFoldedHist(folded: UInt, oldest: UInt, hash: UInt,
+                       historyLength: Int, foldedWidth: Int): UInt = {
+    require(folded.getWidth == foldedWidth)
+    val removed = historyLength min PHRShamt
+    require(oldest.getWidth == removed)
+    val rotated = circularShiftLeft(folded, PHRShamt % foldedWidth)
+    val outgoing = bitsetsXor(foldedWidth, Seq((0 until removed).map { i =>
+      ((historyLength - removed + i + PHRShamt) % foldedWidth, oldest(i))
+    }))
+    // Truncate before folding: short histories must not see high hash bits.
+    rotated ^ outgoing ^ computeFoldedHist(hash, historyLength min hash.getWidth, foldedWidth)
+  }
+
+  def foldHistories(history: UInt): PhrFoldedHistories = {
+    val result = Wire(new PhrFoldedHistories)
+    for ((info, i) <- foldedHistoryInfos.zipWithIndex) {
+      result.folds(i) := computeFoldedHist(history, info.historyLength, info.foldedWidth)
+    }
+    result
+  }
+
+  def oldestHistoryBits(history: UInt): PhrOldestBits = {
+    val result = Wire(new PhrOldestBits)
+    for ((length, i) <- foldedHistoryLengths.zipWithIndex) {
+      result.bits(i) := history(length - 1, length - (length min PHRShamt))
+    }
+    result
+  }
+
+  def updateFoldedHistories(base: PhrFoldedHistories, oldest: PhrOldestBits,
+                            taken: Bool, hash: UInt): PhrFoldedHistories = {
+    val result = Wire(new PhrFoldedHistories)
+    for ((info, i) <- foldedHistoryInfos.zipWithIndex) {
+      result.folds(i) := Mux(taken, updateFoldedHist(base.folds(i), oldest(info.historyLength),
+        hash, info.historyLength, info.foldedWidth), base.folds(i))
+    }
+    result
   }
 
   /**

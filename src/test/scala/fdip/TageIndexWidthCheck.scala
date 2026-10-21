@@ -10,7 +10,7 @@ import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tilelink._
 import boom.fdip.common.{BoomCoreParams, BoomTileParams}
 import boom.fdip.ifu.BranchAttribute
-import boom.fdip.ifu.bpd.BoomBpdParams
+import boom.fdip.ifu.bpd.{BoomBpdParams, BoomPHRParams}
 
 /** Run with: sbt 'boom/Test/runMain boom.fdip.ifu.bpd.tage.TageIndexWidthCheck'. */
 object TageIndexWidthCheck {
@@ -20,7 +20,8 @@ object TageIndexWidthCheck {
     (2048, 16, 10), (512, 32, 10), (512, 119, 10)))
   private val baseParameters = Parameters.empty.alterPartial {
     case TileKey => BoomTileParams(core = BoomCoreParams(fetchWidth = 8,
-      globalHistoryLength = 119, bpd = BoomBpdParams(tage = testTageParams)))
+      globalHistoryLength = 119, bpd = BoomBpdParams(tage = testTageParams,
+        phr = BoomPHRParams(useFoldedHistory = sys.props.get("tage.foldedHistory").contains("true")))))
   }
   private class AddressWidths(implicit p: Parameters) extends LazyModule {
     val visibility = TLEphemeralNode()

@@ -23,6 +23,17 @@ import boom.fdip.ifu._
 // BOOM Config Fragments
 // ---------------------
 
+/** Enable incremental PHR folding without changing TAGE geometry or hashing. */
+class WithFDIPFoldedHistory extends Config((site, here, up) => {
+  case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
+    case tp: BoomTileAttachParams =>
+      val bpd = tp.tileParams.core.bpd
+      tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(
+        bpd = bpd.copy(phr = bpd.phr.copy(useFoldedHistory = true)))))
+    case other => other
+  }
+})
+
 class WithBoomCommitLogPrintf extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(

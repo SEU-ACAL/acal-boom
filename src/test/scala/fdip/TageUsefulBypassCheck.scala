@@ -10,7 +10,7 @@ import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tilelink._
 import boom.fdip.common.{BoomCoreParams, BoomTileParams}
 import boom.fdip.ifu.BranchAttribute
-import boom.fdip.ifu.bpd.BoomBpdParams
+import boom.fdip.ifu.bpd.{BoomBpdParams, BoomPHRParams, HasPhrParameters}
 
 /** Run with: sbt 'boom/Test/runMain boom.fdip.ifu.bpd.tage.TageUsefulBypassCheck'. */
 object TageUsefulBypassCheck {
@@ -18,7 +18,8 @@ object TageUsefulBypassCheck {
   private val baseParameters = Parameters.empty.alterPartial {
     case TileKey => BoomTileParams(core = BoomCoreParams(fetchWidth = 8,
       globalHistoryLength = 119,
-      bpd = BoomBpdParams(tage = BoomTageParams(writeBypassEntries = bypassEntries))))
+      bpd = BoomBpdParams(tage = BoomTageParams(writeBypassEntries = bypassEntries),
+        phr = BoomPHRParams(useFoldedHistory = sys.props.get("tage.foldedHistory").contains("true")))))
   }
   private class AddressWidths(implicit p: Parameters) extends LazyModule {
     val visibility = TLEphemeralNode()
@@ -34,7 +35,7 @@ object TageUsefulBypassCheck {
     case TileVisibilityNodeKey => widths.visibility
   }
 
-  private class Probe extends TageBranchPredictor {
+  private class Probe extends TageBranchPredictor with HasPhrParameters {
     val probe = IO(new Bundle {
       val providerU = Output(Vec(2, UInt(2.W)))
       val providerCtr = Output(UInt(3.W))
@@ -183,6 +184,16 @@ object TageUsefulBypassCheck {
     case v: Vec[_] => v.foreach(zeroInputs)
     case leaf if DataMirror.directionOf(leaf) == ActualDirection.Input => leaf.poke(BigInt(0))
     case _ => ()
+  }
+
+  private def pokeTrainHistory(d: Probe, history: BigInt): Unit = {
+    d.io.train.bits.phr.poke(history)
+    for ((info, i) <- d.foldedHistoryInfos.zipWithIndex) {
+      val folded = (0 until info.historyLength).foldLeft(BigInt(0)) { (value, bit) =>
+        value ^ (((history >> bit) & 1) << (bit % info.foldedWidth))
+      }
+      d.io.train_foldedPhr.folds(i).poke(folded)
+    }
   }
 
   def main(args: Array[String]): Unit = simulate(new Probe) { d =>
@@ -381,10 +392,10 @@ object TageUsefulBypassCheck {
     // T1 keys and write data must remain associated with their original
     // PC/history/position/way/outcome while the next T0 request changes.
     resetPredictor()
-    setup(useful = false); d.io.train.bits.phr.poke(3)
+    setup(useful = false); pokeTrainHistory(d, 3)
     d.clock.step()
     setup(pc = BigInt("80000010", 16), way = 1, useful = false, position = 3)
-    d.io.train.bits.phr.poke(1); d.io.train.bits.cfi.taken.poke(false)
+    pokeTrainHistory(d, 1); d.io.train.bits.cfi.taken.poke(false)
     d.probe.index.expect(3); d.probe.tag(0).expect(4)
     d.probe.newCtr(0).expect(5); d.probe.entryWrite(0).expect(true.B)
     d.probe.entryWrite(1).expect(false.B)

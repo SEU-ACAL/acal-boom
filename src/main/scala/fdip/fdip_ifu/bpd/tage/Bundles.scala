@@ -89,6 +89,8 @@ class TagePredictorIO(implicit p: Parameters) extends TageBundle()(p) {
   val s0_valid  = Input(Bool())
   val s0_pc     = Input(UInt(vaddrBitsExtended.W))
   val s0_ghist  = Input(UInt(globalHistoryLength.W))
+  val s0_foldedPhr = Input(new boom.fdip.ifu.bpd.PhrFoldedHistories)
+  val train_foldedPhr = Input(new boom.fdip.ifu.bpd.PhrFoldedHistories)
   val tage_pred = Output(new TagePrediction())
   val fromBtb   = Input(new TageFromBtbInfo())
   val meta      = Output(new TagePredictMeta(tageParameters.tableInfo.size))

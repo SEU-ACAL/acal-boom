@@ -6,13 +6,8 @@ import org.chipsalliance.cde.config.Parameters
 import boom.fdip.common._
 import boom.fdip.util._
 import boom.perf.ChiselDB
-/*
-PHR 需要考虑：
-1. 算法
-2. 如何更新
-3. 如何重定向
-4. 是否需要维护Fold PHR的状态，如果PHR时序紧张，面积紧张 需要使用fold PHR
-*/
+// The full ring supplies recovery/training and oldest bits. Normal prediction
+// can use incrementally maintained folds without folding the full history.
 class PHR(implicit p: Parameters) extends PHRModule with PhrHelpers {
     class PhrRedirectTrace extends Bundle {
         val cfiPc = UInt(vaddrBitsExtended.W)
@@ -65,7 +60,8 @@ class PHR(implicit p: Parameters) extends PHRModule with PhrHelpers {
         val s0_phr = Output(UInt(PHRWidth.W))
         
         val train_phr = Output(UInt(PHRWidth.W))
-        // val s1_foldPhr
+        val s0_foldedPhr = Output(new PhrFoldedHistories)
+        val train_foldedPhr = Output(new PhrFoldedHistories)
     })
     val phr = RegInit(VecInit(Seq.fill(PHRWidth)(false.B)))
     val ptr = RegInit(0.U.asTypeOf(new PhrPtr(PHRWidth)))
@@ -77,7 +73,7 @@ class PHR(implicit p: Parameters) extends PHRModule with PhrHelpers {
     val s1_fire = io.s1_fire
     val s2_fire = io.s2_fire
     val s0_phrBeforeWrite = readLogical(s0_ptr)
-    val s0_phrValue = WireInit(s0_phrBeforeWrite)
+    val s0_phrValue = WireInit(UInt(PHRWidth.W), s0_phrBeforeWrite)
     io.s0_phr := s0_phrValue
 
     val s1_valid = io.s1Train.valid
@@ -197,6 +193,56 @@ class PHR(implicit p: Parameters) extends PHRModule with PhrHelpers {
             Cat(s0_phrBeforeWrite(PHRWidth-1, PHRHashWidth), phrWriteBits),
             Cat(s0_phrBeforeWrite(PHRWidth-1, PHRHashHighWidth), phrWriteLowBits))
     }
+
+    if (phrParams.useFoldedHistory) {
+        val currentFolded = RegInit(0.U.asTypeOf(new PhrFoldedHistories))
+        val selectedFolded = WireInit(currentFolded)
+        val s1BaseFolded = RegEnable(selectedFolded, s0_fire)
+
+        // Read only the outgoing ring bits. Forward the selected write exactly
+        // as in s0_phrValue, without putting the full logical rotation on this path.
+        def postUpdateBit(index: Int): Bool = {
+            val stored = phr((s0_ptr + (index + 1).U).value)
+            if (index < PHRHashHighWidth) {
+                Mux(phrWriteValid, Mux(phrWriteTaken,
+                    phrWriteBits(index), phrWriteLowBits(index)), stored)
+            } else if (index < PHRHashWidth) {
+                Mux(phrWriteValid && phrWriteTaken, phrWriteBits(index), stored)
+            } else stored
+        }
+        val selectedOldest = Wire(new PhrOldestBits)
+        for ((length, i) <- foldedHistoryLengths.zipWithIndex) {
+            val count = length min PHRShamt
+            selectedOldest.bits(i) := VecInit((length - count until length).map(postUpdateBit)).asUInt
+        }
+        val s1Oldest = RegEnable(selectedOldest, s0_fire)
+        val s2BaseFolded = RegEnable(s1BaseFolded, s1_fire)
+        val s2Oldest = RegEnable(s1Oldest, s1_fire)
+        val s1Folded = updateFoldedHistories(s1BaseFolded, s1Oldest,
+            io.s1Train.taken, Cat(s1_hashHighBits, s1_shiftBits))
+        val s2Folded = updateFoldedHistories(s2BaseFolded, s2Oldest,
+            io.train.s2.prediction.taken, Cat(s2_hashHighBits, s2_shiftBits))
+
+        // Redirect metadata stays ptr + saved low bits. Reconstruct the
+        // pre-branch checkpoint before applying the resolved CFI once.
+        val redirectCheckpoint = Cat(
+            readLogical(redirect_data.phrMeta.ptr)(PHRWidth - 1, PHRHashHighWidth),
+            redirect_data.phrMeta.phrLowBits)
+        val redirectFolded = updateFoldedHistories(foldHistories(redirectCheckpoint),
+            oldestHistoryBits(redirectCheckpoint), redirect_data.prediction.taken,
+            Cat(redirect_hashHighBits, redirect_shiftBits))
+        when(redirect) {
+            selectedFolded := redirectFolded
+        }.elsewhen(s2_override) {
+            selectedFolded := s2Folded
+        }.elsewhen(s1_valid) {
+            selectedFolded := s1Folded
+        }
+        currentFolded := selectedFolded
+        io.s0_foldedPhr := selectedFolded
+    } else {
+        io.s0_foldedPhr := foldHistories(s0_phrValue)
+    }
     /*
     如果 taken 此时 ptr一定是已经更新过的值了(已经-2)，而ptr指示的是下一个要写的位置，比如 phr width为32
     s1发生taken，此时ptr为 30，其需要写入的位置为 31, 0, 1, 2, 3, 4, 5, 6, 7
@@ -258,4 +304,5 @@ class PHR(implicit p: Parameters) extends PHRModule with PhrHelpers {
     trainTrace.log(trainTraceRecord, io.train.bpuTrain.valid, "phr-train")(clock, reset)
 
     io.train_phr := bpuPhrValue(globalHistoryLength-1,0)
+    io.train_foldedPhr := foldHistories(bpuPhrValue)
 }
