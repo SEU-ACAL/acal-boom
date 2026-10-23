@@ -40,19 +40,18 @@ class BoomRasStack(implicit p: Parameters) extends RasModule()(p)
 
   private def tosrInRange(currTosr: RasPtr, currTosw: RasPtr): Bool =
     !isBefore(currTosr, bos) && isBefore(currTosr, currTosw)
+  val aheadTopEntry = RegInit(0.U.asTypeOf(new RasEntry))
+  val aheadNos = RegInit(RasPtr(false.B, 0.U, RasSpecQueueSize))
 
-  private def getTop(currSsp: UInt, currTosr: RasPtr, currTosw: RasPtr): RasEntry =
-    Mux(tosrInRange(currTosr, currTosw), specQueue(currTosr.value), commitStack(currSsp))
+  val writeBypass = RegInit(false.B)
+  val writeBypassEntry = Reg(new RasEntry)
+  val writeBypassNos = Reg(new RasPtr(RasSpecQueueSize))
 
-  val specTopEntry = getTop(ssp, tosr, tosw)
-  io.spec.popAddr := specTopEntry.retAddr
-  io.meta.ssp := ssp
-  io.meta.sctr := sctr
-  // A reclaimed predecessor must stay outside the live interval as the ring
-  // wraps. Otherwise an ancient pointer can alias a newly allocated entry.
-  io.meta.tosr := Mux(tosrInRange(tosr, tosw), tosr, bos.dec())
-  io.meta.tosw := tosw
-  io.meta.nos := specNos(tosr.value)
+  private def getTop(currSsp: UInt, currTosr: RasPtr, currTosw: RasPtr,enableBypass: Bool): RasEntry =
+    Mux(enableBypass, writeBypassEntry, Mux(tosrInRange(currTosr, currTosw), specQueue(currTosr.value), commitStack(currSsp)))
+
+  val specTopEntry = getTop(ssp, tosr, tosw, writeBypass)
+  val specTopNos = Mux(writeBypass, writeBypassNos, specNos(tosr.value))
 
   // Redirect always restores the checkpoint, including redirects caused by
   // ordinary branches. Its optional RAS action then replaces the prediction.
@@ -64,19 +63,120 @@ class BoomRasStack(implicit p: Parameters) extends RasModule()(p)
 
   // Push and pop are alternatives. Compute push from the checkpoint/current
   // top directly, without passing through the pop pointer/counter logic.
-  val baseTop = getTop(base.ssp, base.tosr, base.tosw)
+  val baseTop = Mux(io.redirect.valid, getTop(base.ssp, base.tosr, base.tosw,false.B), getTop(base.ssp, base.tosr, base.tosw,writeBypass))
   val repeatPush = baseTop.retAddr === pushAddr && base.sctr < counterMax
   val pushCtr = Mux(repeatPush, base.sctr + 1.U, 0.U)
+  val writeEntry = WireInit(baseTop)
+  val writeNos = WireInit(base.tosr)
+  when(push) {
+    writeEntry.retAddr  := pushAddr
+    writeEntry.ctr      := pushCtr
+    writeNos            := base.tosr
+  }
 
+  /*
+  如果实现下一拍push
+  需要考虑
+  1. 栈顶需要bypass最新的push，否则栈顶会慢一拍
+  */
+  val realPush = RegNext(push)
+  val realPushAddr = RegEnable(pushAddr,push)
+  val realBaseTop = RegEnable(baseTop,push)
+  val realBase = RegEnable(base,push)
+  val realRepeatPush = realBaseTop.retAddr === realPushAddr && realBase.sctr < counterMax
+  val realPushCtr = Mux(realRepeatPush, realBase.sctr + 1.U, 0.U)
+  val realEntry = WireInit(realBaseTop)
+  when(realPush){
+    realEntry.retAddr := realPushAddr
+    realEntry.ctr := realPushCtr
+  }
+
+
+  when(io.redirect.valid && io.redirect.isCall || io.spec.fire && io.spec.pushValid) {
+    writeBypassEntry := writeEntry
+    writeBypassNos := writeNos
+  }
+
+  when((io.redirect.valid && io.redirect.isCall)) {
+    writeBypass := true.B
+  }.elsewhen(io.redirect.valid) {
+    writeBypass := false.B
+  }.elsewhen(io.spec.fire && io.spec.pushValid) {
+    writeBypass := true.B
+  }.otherwise {
+    writeBypass := false.B
+  }
+
+
+  /*
+  1.last cycle push, this cycle push, use the newest push top ，otherwise use the real top
+  2.redirect is ret，use the top after pop
+  3.redirect not call or ret， only read the top
+  4.spec pop use the top after pop
+  5.otherwise use the top
+  */
+
+  when((io.redirect.valid && io.redirect.isCall) || io.spec.pushValid) {
+    aheadTopEntry := writeEntry
+  }.elsewhen(io.redirect.valid && io.redirect.isRet){
+    val popSsp  = WireDefault(io.redirect.meta.ssp)
+    val popSctr = WireDefault(io.redirect.meta.sctr)
+    val popTosr = io.redirect.meta.nos
+    val popTosw = io.redirect.meta.tosw
+
+    when(io.redirect.meta.sctr > 0.U) {
+      popSctr := io.redirect.meta.sctr - 1.U
+      popSsp  := io.redirect.meta.ssp
+    }.elsewhen(tosrInRange(popTosr, popTosw)) {
+      popSsp  := ptrDec(io.redirect.meta.ssp)
+      popSctr := specQueue(popTosr.value).ctr
+    }.otherwise {
+      popSsp  := ptrDec(io.redirect.meta.ssp)
+      popSctr := commitStack(ptrDec(io.redirect.meta.ssp)).ctr
+    }
+    // We are deciding top for the next cycle, no need to use bypass here
+    aheadTopEntry := getTop(popSsp, popTosr, popTosw,false.B)
+  }.elsewhen(io.redirect.valid){
+    aheadTopEntry := baseTop
+  }.elsewhen(io.spec.fire && io.spec.popValid){
+    val popSsp  = Wire(UInt(log2Ceil(RasCommitStackSize).W))
+    val popSctr = Wire(UInt(RasStackCounterWidth.W))
+    val popTosr = base.nos
+    val popTosw = base.tosw
+
+    when(base.sctr > 0.U) {
+      popSctr := base.sctr - 1.U
+      popSsp  := base.ssp
+    }.elsewhen(tosrInRange(popTosr, popTosw)) {
+      popSsp  := ptrDec(base.ssp)
+      popSctr := specQueue(popTosr.value).ctr
+    }.otherwise {
+      popSsp  := ptrDec(base.ssp)
+      popSctr := commitStack(ptrDec(base.ssp)).ctr
+    }
+    // We are deciding top for the next cycle, no need to use bypass here
+    aheadTopEntry := getTop(popSsp, popTosr, popTosw,false.B)
+  }.elsewhen(realPush){
+    aheadTopEntry := realEntry
+  }.otherwise{
+    aheadTopEntry := getTop(ssp, tosr, tosw,false.B)
+  }
+
+
+
+  //one cycle delay
+  when(realPush) {
+    specQueue(realBase.tosw.value).retAddr := realPushAddr
+    specQueue(realBase.tosw.value).ctr := realPushCtr
+    specNos(realBase.tosw.value) := realBase.tosr
+  }
   when(io.redirect.valid || io.spec.fire) {
     ssp := base.ssp
     sctr := base.sctr
     tosr := base.tosr
     tosw := base.tosw
     when(push) {
-      specQueue(base.tosw.value).retAddr := pushAddr
-      specQueue(base.tosw.value).ctr := pushCtr
-      specNos(base.tosw.value) := base.tosr
+
       tosr := base.tosw
       tosw := base.tosw.inc()
       sctr := pushCtr
@@ -91,7 +191,7 @@ class BoomRasStack(implicit p: Parameters) extends RasModule()(p)
         sctr := base.sctr - 1.U
       }.otherwise {
         ssp := ptrDec(base.ssp)
-        sctr := getTop(ptrDec(base.ssp), popTosr, base.tosw).ctr
+        sctr := getTop(ptrDec(base.ssp), popTosr, base.tosw, false.B).ctr
       }
     }
   }
@@ -124,5 +224,15 @@ class BoomRasStack(implicit p: Parameters) extends RasModule()(p)
       bos := io.commit.metaTosw.dec()
     }
   }
+
+  io.spec.popAddr := aheadTopEntry.retAddr
+  io.meta.ssp := ssp
+  io.meta.sctr := sctr
+  // A reclaimed predecessor must stay outside the live interval as the ring
+  // wraps. Otherwise an ancient pointer can alias a newly allocated entry.
+  io.meta.tosr := Mux(tosrInRange(tosr, tosw), tosr, bos.dec())
+  io.meta.tosw := tosw
+  io.meta.nos := specTopNos
+
   io.specNearOverflow := distanceBetween(tosw, bos) > (RasSpecQueueSize - 2).U
 }
