@@ -63,7 +63,7 @@ class BoomRasStack(implicit p: Parameters) extends RasModule()(p)
 
   // Push and pop are alternatives. Compute push from the checkpoint/current
   // top directly, without passing through the pop pointer/counter logic.
-  val baseTop = Mux(io.redirect.valid, getTop(base.ssp, base.tosr, base.tosw,false.B), getTop(base.ssp, base.tosr, base.tosw,writeBypass))
+  val baseTop = Mux(io.redirect.valid, getTop(base.ssp, base.tosr, base.tosw,false.B), aheadTopEntry)
   val repeatPush = baseTop.retAddr === pushAddr && base.sctr < counterMax
   val pushCtr = Mux(repeatPush, base.sctr + 1.U, 0.U)
   val writeEntry = WireInit(baseTop)
@@ -230,7 +230,7 @@ class BoomRasStack(implicit p: Parameters) extends RasModule()(p)
   io.meta.sctr := sctr
   // A reclaimed predecessor must stay outside the live interval as the ring
   // wraps. Otherwise an ancient pointer can alias a newly allocated entry.
-  io.meta.tosr := Mux(tosrInRange(tosr, tosw), tosr, bos.dec())
+  io.meta.tosr := tosr
   io.meta.tosw := tosw
   io.meta.nos := specTopNos
 

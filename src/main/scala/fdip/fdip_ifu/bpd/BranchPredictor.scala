@@ -292,6 +292,9 @@ class BranchPredictor(implicit p: Parameters) extends BpdModule()(p)
   val s2_btbTargetDiffVec =  s2_btbResp.map{btb =>
     btb.valid && (btb.bits.target =/= s1_previous_pred_info.pred.target)
   }
+  val s2_btbPositionDiffVec = s2_btbResp.map{btb =>
+    btb.valid && btb.bits.cfiPosition =/= s1_previous_pred_info.pred.cfiPosition
+  }
   val s2_btbTargetDiff = Mux1H(s2_firstTakenBranchOH, s2_btbTargetDiffVec)
   val s2_fallThroughDiff = s1_previous_pred_info.pred.target =/= nextFetch(s2_pc)
   val s2_targetDiff =
@@ -299,9 +302,14 @@ class BranchPredictor(implicit p: Parameters) extends BpdModule()(p)
       s2_useRas -> s2_retTargetDiff,
       s2_firstTakenBranch.valid -> s2_btbTargetDiff
     ))
+
+  // val s2_btbDirDiff = Mux1H(s2_firstTakenBranchOH, s2_btbDirDiffVec)
+  val s2_btbPositionDiff = Mux1H(s2_firstTakenBranchOH, s2_btbPositionDiffVec)
+
   val s2_directionDiff = s1_previous_pred_info.pred.taken =/= s2_prediction.taken
   val s2_positionDiff = s1_previous_pred_info.pred.taken && s2_prediction.taken &&
-    (s1_previous_pred_info.pred.cfiPosition =/= s2_prediction.cfiPosition)
+    (s2_btbPositionDiff)
+
   s2_redirect := io.toFtq.resp.bits.f2.valid && s1_previous_pred_info.valid &&
     (s2_directionDiff || s2_positionDiff || s2_targetDiff)
  

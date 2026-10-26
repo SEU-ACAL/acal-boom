@@ -107,7 +107,8 @@ trait PhrHelpers extends HasPhrParameters {
   def oldestHistoryBits(history: UInt): PhrOldestBits = {
     val result = Wire(new PhrOldestBits)
     for ((length, i) <- foldedHistoryLengths.zipWithIndex) {
-      result.bits(i) := history(length - 1, length - (length min PHRShamt))
+      val count = length min PHRShamt
+      result.bits(i) := history(length - 1, length - count)
     }
     result
   }
@@ -116,8 +117,10 @@ trait PhrHelpers extends HasPhrParameters {
                             taken: Bool, hash: UInt): PhrFoldedHistories = {
     val result = Wire(new PhrFoldedHistories)
     for ((info, i) <- foldedHistoryInfos.zipWithIndex) {
-      result.folds(i) := Mux(taken, updateFoldedHist(base.folds(i), oldest(info.historyLength),
-        hash, info.historyLength, info.foldedWidth), base.folds(i))
+      result.folds(i) := Mux(taken,
+        updateFoldedHist(base.folds(i), oldest(info.historyLength), hash,
+          info.historyLength, info.foldedWidth),
+        base.folds(i))
     }
     result
   }

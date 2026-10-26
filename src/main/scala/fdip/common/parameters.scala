@@ -100,6 +100,9 @@ case class BoomCoreParams(
   trace: Boolean = false,
 
   /* debug stuff */
+  // Keep full PC and original instruction payloads in the FetchBuffer for
+  // commit logging and trace. Disable for frontend synthesis without them.
+  enableFetchBufferDebug: Boolean = true,
   enableCommitLogPrintf: Boolean = false,
   enableBranchPrintf: Boolean = false,
   enableMemtracePrintf: Boolean = false
@@ -107,6 +110,8 @@ case class BoomCoreParams(
 // DOC include end: BOOM Parameters
 ) extends freechips.rocketchip.tile.CoreParams
 {
+  require(enableFetchBufferDebug || !(trace || enableCommitLogPrintf || enableBranchPrintf),
+    "FDIP trace and commit/branch logging require enableFetchBufferDebug=true")
   override def traceCustom = Some(new BoomTraceBundle)
   val xLen = 64
   val haveFSDirty = true
@@ -286,6 +291,7 @@ trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
 
   //***********************************
   // Debug printout parameters
+  val enableFetchBufferDebug = boomParams.enableFetchBufferDebug
   val COMMIT_LOG_PRINTF   = boomParams.enableCommitLogPrintf // dump commit state, for comparision against ISA sim
   val BRANCH_PRINTF       = boomParams.enableBranchPrintf // dump branch predictor results
   val MEMTRACE_PRINTF     = boomParams.enableMemtracePrintf // dump trace of memory accesses to L1D for debugging

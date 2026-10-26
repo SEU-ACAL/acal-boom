@@ -51,9 +51,12 @@ class FAMicroBTBBranchPredictor(implicit p: Parameters) extends UbtbModule()(p) 
     entry.tag === s0_req_tag(tagSz-1,0) && entry.valid
   }))
   val s1_hits      = s1_hit_ohs.reduce(_||_)
-  val s1_hit_entry = PriorityEncoder(s1_hit_ohs)
   val s1_instOffset = s1_pc(log2Ceil(fetchBytes)-1,1)
-  val s1_hitAfterOffset = s1_hits && btb_entries(s1_hit_entry).position >= s1_instOffset
+  val s1_hitAfterOffset = Mux1H(s1_hit_ohs, btb_entries.map(entry => entry.position >= s1_instOffset)) && s1_hits
+  val s1_hit_entry = PriorityEncoder(s1_hit_ohs)
+
+  //
+  // val s1_hitAfterOffset = s1_hits && btb_entries(s1_hit_entry).position >= s1_instOffset
 
   io.resp.valid              := s1_valid && s1_hitAfterOffset && btb_entries(s1_hit_entry).valid
   io.resp.bits.attribute     := Mux(s1_hits, btb_entries(s1_hit_entry).attribute, 0.U.asTypeOf(new BranchAttribute))

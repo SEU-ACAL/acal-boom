@@ -95,21 +95,23 @@ class FetchBuffer(implicit p: Parameters) extends BoomModule
     in_uops(i)                := DontCare
     in_mask(i)                := io.enq.valid && io.enq.bits.mask(i)
     in_uops(i).edge_inst      := false.B
-    in_uops(i).debug_pc       := pc
+    in_uops(i).debug_pc       := (if (enableFetchBufferDebug) pc else 0.U)
     in_uops(i).pc_lob         := pc
 
     in_uops(i).is_sfb         := io.enq.bits.sfbs(i) || io.enq.bits.shadowed_mask(i)
 
     if (i == 0) {
       when (io.enq.bits.edge_inst) {
-        in_uops(i).debug_pc  := fetchAlign(io.enq.bits.pc)  - 2.U
+        if (enableFetchBufferDebug) {
+          in_uops(i).debug_pc := fetchAlign(io.enq.bits.pc) - 2.U
+        }
         in_uops(i).pc_lob    := pc //这个之后会处理，这里只需要和输入pc一致就可以
         in_uops(i).edge_inst := true.B
       }
     }
     in_uops(i).ftq_idx        := io.enq.bits.ftq_idx
     in_uops(i).inst           := io.enq.bits.exp_insts(i)
-    in_uops(i).debug_inst     := io.enq.bits.insts(i)
+    in_uops(i).debug_inst     := (if (enableFetchBufferDebug) io.enq.bits.insts(i) else 0.U)
     in_uops(i).is_rvc         := io.enq.bits.insts(i)(1,0) =/= 3.U
     in_uops(i).taken          := io.enq.bits.cfiPosition.bits === Mux(in_uops(i).is_rvc || in_uops(i).edge_inst, i.U, (i + 1).U) && io.enq.bits.cfiPosition.valid
 
@@ -142,6 +144,16 @@ class FetchBuffer(implicit p: Parameters) extends BoomModule
       when (do_enq && in_mask(i) && enq_idxs(i)(j)) {
         ram(j) := in_uops(i)
       }
+    }
+  }
+
+  if (!enableFetchBufferDebug) {
+    // Override the conditional whole-uop writes so these two fields have no
+    // mask/enqueue/hold feedback. Constant propagation removes their storage;
+    // preserve the MicroOp interface and all functional fields.
+    for (j <- 0 until numEntries) {
+      ram(j).debug_pc := 0.U
+      ram(j).debug_inst := 0.U
     }
   }
 

@@ -12,7 +12,7 @@ case class BoomPHRParams(
   Shamt: Int = 2,
   HashWidth: Int = 12,
   HashHighWidth: Int = 10,
-  useFoldedHistory: Boolean = false
+  useFoldedHistory: Boolean = true
 ) {
   require(Shamt > 0 && HashHighWidth > 0 && HashWidth == Shamt + HashHighWidth)
 }

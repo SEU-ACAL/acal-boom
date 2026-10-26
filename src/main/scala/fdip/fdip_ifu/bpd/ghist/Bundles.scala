@@ -39,11 +39,12 @@ class PhrFoldedHistories(implicit p: Parameters) extends PHRBundle()(p) with Has
   }
 }
 
-/** Oldest bits are shared by all fold widths of the same history length. */
+/** Outgoing ring-history bits shared by folds with the same history length. */
 class PhrOldestBits(implicit p: Parameters) extends PHRBundle()(p) with HasPhrParameters {
   val bits = MixedVec(foldedHistoryLengths.map(length => UInt((length min PHRShamt).W)))
   def apply(historyLength: Int): UInt = bits(foldedHistoryLengths.indexOf(historyLength))
 }
+
 class PhrS1Train(implicit p: Parameters) extends PHRBundle()(p) with HasBpdParameters {
   val valid = Bool()
   val taken = Bool()

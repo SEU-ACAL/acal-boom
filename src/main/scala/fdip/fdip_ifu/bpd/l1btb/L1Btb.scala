@@ -98,7 +98,7 @@ with L1BTBHelper{
 	counters.io.ren := s0_valid
 	counters.io.raddr := s0_idx
 	val s1_req_rcnt = counters.io.rdata
-	val s1_req_valid = RegNext(VecInit(entryValid.map(way => way(s0_idx(log2Ceil(nSets)-1, 0)))))
+	val s1_req_valid = VecInit(entryValid.map(way => way(s1_idx(log2Ceil(nSets)-1, 0))))
 	val s1_req_tag   = WireInit(s1_idx >> log2Ceil(nSets))
 
 

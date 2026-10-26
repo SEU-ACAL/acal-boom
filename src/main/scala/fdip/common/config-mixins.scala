@@ -34,6 +34,15 @@ class WithFDIPFoldedHistory extends Config((site, here, up) => {
   }
 })
 
+/** Control the full-PC/original-instruction debug payload in FDIP FetchBuffer. */
+class WithFDIPFetchBufferDebug(enabled: Boolean = true) extends Config((site, here, up) => {
+  case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
+    case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(
+      core = tp.tileParams.core.copy(enableFetchBufferDebug = enabled)))
+    case other => other
+  }
+})
+
 class WithBoomCommitLogPrintf extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(

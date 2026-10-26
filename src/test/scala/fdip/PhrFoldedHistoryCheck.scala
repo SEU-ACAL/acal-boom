@@ -61,7 +61,7 @@ object PhrFoldedHistoryCheck {
 
   private class ObservedPHR extends PHR {
     val lookupPointer = IO(Output(UInt(PHRPtrWidth.W)))
-    lookupPointer := s0_ptr.value
+    lookupPointer := s0Ptr.value
     for ((info, i) <- foldedHistoryInfos.zipWithIndex) {
       assert(io.s0_foldedPhr.folds(i) ===
         computeFoldedHist(io.s0_phr, info.historyLength, info.foldedWidth),
@@ -137,16 +137,16 @@ object PhrFoldedHistoryCheck {
   private val mask = (BigInt(1) << 119) - 1
   private def fold(history: BigInt, length: Int, width: Int): BigInt =
     (0 until length).foldLeft(BigInt(0))((value, bit) => value ^ (((history >> bit) & 1) << (bit % width)))
-  private case class Snapshot(history: BigInt, pointer: Int)
+  private case class Snapshot(history: BigInt, pointer: Int, flag: Boolean = false)
   private case class Outcome(taken: Boolean, pc: BigInt, target: BigInt)
   private def pathHash(outcome: Outcome): BigInt =
     ((((outcome.pc >> 1) & 0x1ff) << 4) ^ ((outcome.target >> 2) & 0x7fff)) & 0xfff
   private def update(snapshot: Snapshot, outcome: Outcome): Snapshot =
     if (outcome.taken) Snapshot(((snapshot.history << 2) ^ pathHash(outcome)) & mask,
-      (snapshot.pointer + 127 - 2) % 127) else snapshot
+      (snapshot.pointer + 127 - 2) % 127, snapshot.flag ^ (snapshot.pointer < 2)) else snapshot
   private def pokeMeta(meta: PhrMeta, snapshot: Snapshot): Unit = {
     meta.ptr.value.poke(snapshot.pointer)
-    meta.ptr.flag.poke(false)
+    meta.ptr.flag.poke(snapshot.flag)
     meta.phrLowBits.poke(snapshot.history & 0x3ff)
   }
 
@@ -161,6 +161,13 @@ object PhrFoldedHistoryCheck {
     var overrides = 0
     var training = 0
     var wraps = 0
+    def saveCheckpoint(snapshot: Snapshot, flush: Boolean, accepted: Boolean): Unit = {
+      checkpoints = if (flush) {
+        if (accepted) Vector(snapshot) else Vector.empty
+      } else if (accepted) {
+        (checkpoints :+ snapshot).takeRight(3)
+      } else checkpoints
+    }
     def outcome(taken: Boolean): Outcome = Outcome(taken,
       BigInt("80000000", 16) + random.nextInt(8192) * 2,
       BigInt("80000000", 16) + random.nextInt(32768) * 2)
@@ -203,6 +210,8 @@ object PhrFoldedHistoryCheck {
         d.io.train.bpuTrain.bits.startPc.poke(BigInt("80000000", 16) + random.nextInt(1024) * 2)
         d.io.train.bpuTrain.bits.bpuTraincfi.taken.poke(random.nextBoolean())
         d.io.train.bpuTrain.bits.bpuTraincfi.target.poke(BigInt("80001000", 16))
+        assert(d.io.trainHistory.peek().litValue == checkpoint.history,
+          s"train checkpoint cycle=$cycles checkpoint=$checkpoint current=$current redirect=$redirect s2=$s2")
         d.io.trainHistory.expect(checkpoint.history)
         training += 1
       }
@@ -218,7 +227,7 @@ object PhrFoldedHistoryCheck {
       stage2 = if (flush) None else if (s1.nonEmpty) stage1 else None
       stage1 = if (s0) Some(selected) else if (flush || s1.nonEmpty) None else stage1
       current = selected
-      checkpoints = if (flush) Vector(selected) else (checkpoints :+ selected).takeRight(3)
+      saveCheckpoint(selected, flush, s0)
       cycles += 1
     }
     zeroInputs(d.io)
@@ -242,9 +251,10 @@ object PhrFoldedHistoryCheck {
       val takeS1 = stage1.nonEmpty && random.nextInt(5) != 0
       val s1 = if (takeS1) Some(outcome(random.nextBoolean())) else None
       val s2 = if (stage2.nonEmpty && random.nextInt(3) == 0) Some(outcome(random.nextBoolean())) else None
-      val redirect = if (random.nextInt(17) == 0)
+      val redirect = if (checkpoints.nonEmpty && random.nextInt(17) == 0)
         Some(checkpoints(random.nextInt(checkpoints.size)) -> outcome(random.nextBoolean())) else None
-      val train = if (random.nextBoolean()) Some(checkpoints(random.nextInt(checkpoints.size))) else None
+      val train = if (checkpoints.nonEmpty && random.nextBoolean())
+        Some(checkpoints(random.nextInt(checkpoints.size))) else None
       cycle((takeS1 || stage1.isEmpty || s2.nonEmpty || redirect.nonEmpty) && random.nextInt(6) != 0,
         s1, s2, redirect, train)
     }
