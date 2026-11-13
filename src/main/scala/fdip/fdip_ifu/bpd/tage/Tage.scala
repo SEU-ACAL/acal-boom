@@ -65,10 +65,14 @@ class TageTable(val nRows: Int, val tagSz: Int, val histLength: Int, val uBitPer
   val doing_clear_u = RegInit(false.B)
 
 
+  // SRAM contents are unknown until the reset sweep finishes. Qualify the
+  // response with the state at read launch, including the last reset write,
+  // so early prediction metadata cannot train useAltOnNa with unknown data.
+  val readResponseValid = RegNext(!doing_reset && io.readReq.head.valid, false.B)
   for(i <- 0 until TageNways){
     val readEntryResp = table.io.rdata(i)
     val readUsefulResp = usefulCnt.io.rdata(i)
-    io.readResp(i).valid := readEntryResp.valid
+    io.readResp(i).valid := readResponseValid && readEntryResp.valid
     io.readResp(i).ctr := readEntryResp.ctr
     io.readResp(i).tag := readEntryResp.tag
     io.readResp(i).u   := Mux(doing_clear_u, 0.U, readUsefulResp)
@@ -307,25 +311,36 @@ class TageBranchPredictor(implicit p: Parameters) extends TageModule()(p)
 				s"predict-t${tableIdx}-w${i}-way${wayIdx}"
 			)(clock, reset)
 		}
-    val hasProvider = hitMask.map(_.asUInt.orR).reduce(_||_)
-    val providerHitTableMask = hitMask.map(_.asUInt.orR)
+    val predictConditional = s2_valid && branch.valid && branch.bits.attribute.isConditional
+    val providerHitTableMask = hitMask.map(_.asUInt.orR && predictConditional)
+    val hasProvider = providerHitTableMask.reduce(_||_)
     val providerOH = PriorityEncoderOH(providerHitTableMask.reverse).reverse
     val providerIdx = OHToUInt(providerOH)
     val providerHitwayMask = VecInit(PriorityEncoderOH(hitMask(providerIdx)))
-    val providerWayEntry = Mux1H(providerOH, s2_tageResults)
-    val providerFinalEntry = Mux1H(providerHitwayMask, providerWayEntry)
+    // val providerWayEntry = Mux1H(providerOH, s2_tageResults)
+    val providerWayEntry = hitMask.zip(s2_tageResults).map { case (mask, entries) =>
+      Mux1H(PriorityEncoderOH(mask), entries)
+    }
+    val providerFinalEntry = Mux1H(providerOH, providerWayEntry)
 
     val hitWithoutProviderMask = VecInit(providerHitTableMask.zip(providerOH).map{case(h,p)=>h && !p})
     val hasAlt = hasProvider && hitWithoutProviderMask.reduce(_||_)
     val altOH = PriorityEncoderOH(hitWithoutProviderMask.reverse).reverse
     val altIdx = OHToUInt(altOH)
     val altHitwayMask = VecInit(PriorityEncoderOH(hitMask(altIdx)))
-    val altWayEntry = Mux1H(altOH, s2_tageResults)
-    val altFinalEntry = Mux1H(altHitwayMask, altWayEntry)
+    // val altWayEntry = Mux1H(altOH, s2_tageResults)
+    val altWayEntry = hitMask.zip(s2_tageResults).map { case (mask, entries) =>
+      Mux1H(PriorityEncoderOH(mask), entries)
+    }
+    val altFinalEntry = Mux1H(altOH, altWayEntry)
 
     val altConf = Mux(hasAlt, (altFinalEntry.ctr=/=3.U && altFinalEntry.ctr=/=4.U), !s2_baseWeak(i))
     val useAltOnNaIdx = Cat(providerIdx,altConf)
-    val useAltOnNaValue = useAltOnNa(useAltOnNaIdx)
+    val useAltOnNaPredValue = (0 to 1).map{i=>
+      val idx=  Cat(providerIdx,i.U)
+      useAltOnNa(idx)
+    }
+    val useAltOnNaValue = Mux(altConf,useAltOnNaPredValue(1),useAltOnNaPredValue(0))
     val isUseAlt = useAltOnNaValue(UseAltOnNaWidth-1) === 1.U && (providerFinalEntry.ctr===3.U || providerFinalEntry.ctr===4.U)
     //TODO: add alt sel
     val useProvider = hasProvider && !isUseAlt

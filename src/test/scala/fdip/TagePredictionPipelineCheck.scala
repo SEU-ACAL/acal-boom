@@ -89,6 +89,15 @@ object TagePredictionPipelineCheck {
         d.io.s0_valid.poke(req.valid)
         d.io.s0_pc.poke(BigInt("80000000", 16) + req.pcOffset)
         d.io.s0_ghist.poke(req.history)
+        // Keep both history interfaces consistent: folded lookup is now the
+        // default, while the seeded rows/tags describe the same raw history.
+        d.io.s0_foldedPhr.foldedHistoryInfos.zip(d.io.s0_foldedPhr.folds).foreach {
+          case (info, fold) =>
+            val mask = (BigInt(1) << info.foldedWidth) - 1
+            val value = (0 until info.historyLength by info.foldedWidth)
+              .map(shift => (BigInt(req.history) >> shift) & mask).reduce(_ ^ _)
+            fold.poke(value)
+        }
       }
       requests.lift(cycle - 1).foreach { req =>
         req.positions.zipWithIndex.foreach { case (position, slot) =>
@@ -116,6 +125,9 @@ object TagePredictionPipelineCheck {
             val ctr = if (req.history == 1) 7 - counters(provider) else counters(provider)
             d.io.meta.provider(slot).bits.expect(provider)
             d.io.meta.provider_wayMask(slot).expect(1 << (provider % 2))
+            val observedCtr = d.io.meta.provider_ctr(slot).peek().litValue
+            assert(observedCtr == ctr,
+              s"cycle=$cycle slot=$slot provider=$provider: provider ctr=$observedCtr, expected=$ctr; selected ctr=${d.io.tage_pred.selectedEntry(slot).ctr.peek().litValue}")
             d.io.tage_pred.taken(slot).bits.expect((ctr >= 4).B)
             d.io.tage_pred.selectedEntry(slot).tableIdx.expect(provider)
             d.io.tage_pred.selectedEntry(slot).ctr.expect(ctr)
