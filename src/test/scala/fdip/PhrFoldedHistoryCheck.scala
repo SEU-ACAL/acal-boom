@@ -15,12 +15,14 @@ import boom.fdip.ifu.bpd.tage.{BoomTageParams, TageBranchPredictor}
 /** sbt 'boom/Test/runMain boom.fdip.ifu.bpd.PhrFoldedHistoryCheck' */
 object PhrFoldedHistoryCheck {
   private val customGeometry = sys.props.get("folded.customGeometry").contains("true")
+  private val ftqEntries = sys.props.get("folded.ftqEntries").map(_.toInt).getOrElse(4)
+  private val ringSize = 119 + 2 * ftqEntries
   private val tage = if (customGeometry) BoomTageParams(tableInfo = Seq(
     (512, 1, 10), (512, 8, 10), (1024, 9, 10),
     (2048, 11, 10), (512, 32, 10), (1024, 119, 10))) else BoomTageParams()
   private val baseParameters = Parameters.empty.alterPartial {
     case TileKey => BoomTileParams(core = BoomCoreParams(fetchWidth = 8, globalHistoryLength = 119,
-      ftq = FtqParameters(4), bpd = BoomBpdParams(tage = tage,
+      ftq = FtqParameters(ftqEntries), bpd = BoomBpdParams(tage = tage,
         phr = BoomPHRParams(useFoldedHistory = true))))
   }
   private class AddressWidths(implicit p: Parameters) extends LazyModule {
@@ -143,7 +145,7 @@ object PhrFoldedHistoryCheck {
     ((((outcome.pc >> 1) & 0x1ff) << 4) ^ ((outcome.target >> 2) & 0x7fff)) & 0xfff
   private def update(snapshot: Snapshot, outcome: Outcome): Snapshot =
     if (outcome.taken) Snapshot(((snapshot.history << 2) ^ pathHash(outcome)) & mask,
-      (snapshot.pointer + 127 - 2) % 127, snapshot.flag ^ (snapshot.pointer < 2)) else snapshot
+      (snapshot.pointer + ringSize - 2) % ringSize, snapshot.flag ^ (snapshot.pointer < 2)) else snapshot
   private def pokeMeta(meta: PhrMeta, snapshot: Snapshot): Unit = {
     meta.ptr.value.poke(snapshot.pointer)
     meta.ptr.flag.poke(snapshot.flag)
@@ -224,7 +226,7 @@ object PhrFoldedHistoryCheck {
       if (s1.exists(_.taken) && stage1.exists(_.pointer < 2)) wraps += 1
       d.clock.step()
       val flush = redirect.nonEmpty || s2.nonEmpty
-      stage2 = if (flush) None else if (s1.nonEmpty) stage1 else None
+      stage2 = if (flush) None else if (s1.nonEmpty) stage1 else stage2
       stage1 = if (s0) Some(selected) else if (flush || s1.nonEmpty) None else stage1
       current = selected
       saveCheckpoint(selected, flush, s0)
@@ -237,6 +239,17 @@ object PhrFoldedHistoryCheck {
     for (_ <- 0 until 150) cycle(true, Some(outcome(true)))
     cycle(false, Some(outcome(false)))
     cycle(false)
+    // Hold S1, then hold S2 through bubbles before correcting its prediction.
+    // The outgoing bits must remain paired with their folded checkpoint.
+    for (taken <- Seq(false, true)) {
+      cycle(true)
+      cycle(false)
+      cycle(false)
+      cycle(false, Some(outcome(true)))
+      cycle(false)
+      cycle(false)
+      cycle(true, s2 = Some(outcome(taken)))
+    }
     // Explicit direction undo/insert, target correction, bubbles and priority.
     for (first <- Seq(false, true); corrected <- Seq(false, true)) {
       cycle(true)
@@ -261,7 +274,8 @@ object PhrFoldedHistoryCheck {
     cycle(false)
     assert(redirects > 50 && overrides > 50 && training > 500 && wraps > 1)
     println(s"PASS: PHR/TAGE full-history equivalence ($cycles cycles, $redirects redirects, " +
-      s"$overrides overrides, $training train checkpoints, $wraps S1 wraps, custom=$customGeometry)")
+      s"$overrides overrides, $training train checkpoints, $wraps S1 wraps, " +
+      s"custom=$customGeometry, ringSize=$ringSize)")
   }
 
   def main(args: Array[String]): Unit = {

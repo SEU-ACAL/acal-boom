@@ -207,8 +207,16 @@ class PHR(implicit p: Parameters) extends PHRModule with PhrHelpers {
         val s2FoldedCheckpoint = RegEnable(
             s1FoldedCheckpoint, 0.U.asTypeOf(new PhrFoldedHistories), s1_fire)
 
-        val s1Oldest = oldestHistoryBits(s1CheckpointPhr)
-        val s2Oldest = oldestHistoryBits(s2CheckpointPhr)
+        // Capture outgoing bits from the same logical history as the folds,
+        // including pending writes and checkpoint low-bit restoration.
+        // S1/S2 updates then need no pointer-based history read for folding.
+        val s1OldestCheckpoint = RegEnable(
+            oldestHistoryBits(s0Phr), 0.U.asTypeOf(new PhrOldestBits), s0_fire)
+        val s2OldestCheckpoint = RegEnable(
+            s1OldestCheckpoint, 0.U.asTypeOf(new PhrOldestBits), s1_fire)
+
+        val s1Oldest = s1OldestCheckpoint
+        val s2Oldest = s2OldestCheckpoint
         val redirectOldest = oldestHistoryBits(redirectCheckpointPhr)
         val s1FoldedUpdate = updateFoldedHistories(
             s1FoldedCheckpoint, s1Oldest, s1_data.prediction.taken,
