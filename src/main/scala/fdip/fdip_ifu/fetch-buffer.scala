@@ -132,11 +132,14 @@ class FetchBuffer(implicit p: Parameters) extends BoomModule
     Cat(ptr(n-2,0), ptr(n-1))
   }
 
-  var enq_idx = tail
+  // Prefix counts advance the one-hot tail by the number of earlier uops.
+  def rotateTail(k: UInt): UInt =
+    (Cat(tail, tail) << k)(2 * numEntries - 1, numEntries)
+  val rank = (0 until fetchWidth).map(i => PopCount(in_mask.take(i)))
   for (i <- 0 until fetchWidth) {
-    enq_idxs(i) := enq_idx
-    enq_idx = Mux(in_mask(i), inc(enq_idx), enq_idx)
+    enq_idxs(i) := rotateTail(rank(i))
   }
+  val enq_idx = rotateTail(PopCount(in_mask))
 
   // Step 3: Write MicroOps into the RAM.
   for (i <- 0 until fetchWidth) {
