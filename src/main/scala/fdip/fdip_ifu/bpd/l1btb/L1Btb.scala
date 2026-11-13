@@ -98,7 +98,12 @@ with L1BTBHelper{
 	counters.io.ren := s0_valid
 	counters.io.raddr := s0_idx
 	val s1_req_rcnt = counters.io.rdata
-	val s1_req_valid = VecInit(entryValid.map(way => way(s1_idx(log2Ceil(nSets)-1, 0))))
+	// Capture validity with the SRAM read. A concurrent allocation changes the
+	// live valid bit after the edge, but a read-first macro returns the old word
+	// (possibly uninitialized). Never qualify that old word with the new valid.
+	val s1_req_valid = RegNext(VecInit(entryValid.map(way =>
+		s0_valid && way(s0_idx(log2Ceil(nSets)-1, 0)))),
+		VecInit(Seq.fill(nWays)(false.B)))
 	val s1_req_tag   = WireInit(s1_idx >> log2Ceil(nSets))
 
 
@@ -106,7 +111,11 @@ with L1BTBHelper{
 	val s1_hits = VecInit((0 until nWays) map { w =>
 		s1_req_valid(w) && s1_req_rbtb(w).tag === s1_req_tag(tagSz-1,0)
 	})
-	io.s1_position := s1_req_rbtb.map(_.position)
+	// Invalid SRAM words have no position. Keep them out of TAGE's lookup
+	// tags and the ordering matrix, including metadata used by later training.
+	io.s1_position := VecInit(s1_req_rbtb.zip(s1_hits).map { case (entry, hit) =>
+		Mux(hit, entry.position, 0.U)
+	})
 	io.s1_weak := VecInit((0 until nWays) map { w =>
 		s1_req_valid(w) && (s1_req_rcnt(w)=== 1.U || s1_req_rcnt(w)=== 2.U)
 	})

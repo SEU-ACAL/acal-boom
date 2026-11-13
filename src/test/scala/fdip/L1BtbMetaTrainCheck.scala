@@ -44,6 +44,8 @@ object L1BtbMetaTrainCheck {
       val candidateMask = Output(UInt(nWays.W))
       val victim = Output(UInt(log2Ceil(nWays).W))
       val readCtr = Output(Vec(nWays, UInt(2.W)))
+      val readValid = Output(Vec(nWays, Bool()))
+      val readHit = Output(Vec(nWays, Bool()))
     })
     probe.hit := t1_blockHits
     probe.cfiHit := t1_cfiHit
@@ -55,6 +57,8 @@ object L1BtbMetaTrainCheck {
     probe.candidateMask := t1_candidateMask
     probe.victim := replacementWay
     probe.readCtr := s1_req_rcnt
+    probe.readValid := s1_req_valid
+    probe.readHit := s1_hits
   }
 
   private def zeroInputs(data: Data): Unit = data match {
@@ -105,6 +109,56 @@ object L1BtbMetaTrainCheck {
         m.valid.poke(valid); m.bits.hit.poke(hit)
         m.bits.position.poke(position); m.bits.ctr.poke(ctr)
         m.bits.attribute.branchType.poke(BranchAttribute.BranchType.Conditional.litValue)
+      }
+
+      // Empty ways must remain invalid even when the read itself is enabled.
+      resetBtb()
+      d.io.f0_pc.poke(pc); d.io.f0_valid.poke(true); d.clock.step()
+      for (way <- 0 until 4) {
+        d.probe.readValid(way).expect(false.B)
+        d.probe.readHit(way).expect(false.B)
+        d.io.s1_position(way).expect(0)
+      }
+
+      // Read-first SRAM data and validity must describe the same pre-write
+      // state when the first allocation and a lookup share an edge.
+      train(mispredict = true); d.clock.step()
+      val concurrentWay = d.probe.victim.peek().litValue.toInt
+      d.probe.entryWrite(concurrentWay).expect(true.B)
+      d.io.train.valid.poke(false)
+      d.io.f0_pc.poke(pc); d.io.f0_valid.poke(true); d.clock.step()
+      for (way <- 0 until 4) {
+        d.probe.readValid(way).expect(false.B)
+        d.probe.readHit(way).expect(false.B)
+        d.io.s1_position(way).expect(0)
+      }
+      d.clock.step()
+      for (way <- 0 until 4) {
+        d.probe.readValid(way).expect((way == concurrentWay).B)
+        d.probe.readHit(way).expect((way == concurrentWay).B)
+        d.io.s1_position(way).expect(if (way == concurrentWay) 5 else 0)
+      }
+      d.clock.step()
+      for (way <- 0 until 4) d.io.resp(way).valid.expect((way == concurrentWay).B)
+      d.io.resp(concurrentWay).bits.target.expect(pc + 128)
+
+      // A set hit with the wrong tag must not expose its stored position.
+      d.io.f0_pc.poke(pc + 256 * 16); d.clock.step()
+      for (way <- 0 until 4) {
+        d.probe.readValid(way).expect((way == concurrentWay).B)
+        d.probe.readHit(way).expect(false.B)
+        d.io.s1_position(way).expect(0)
+      }
+      d.io.f0_valid.poke(false); d.clock.step()
+      for (way <- 0 until 4) d.probe.readValid(way).expect(false.B)
+
+      // Reset clears validity even though the allocated SRAM word remains.
+      resetBtb()
+      d.io.f0_pc.poke(pc); d.io.f0_valid.poke(true); d.clock.step(2)
+      for (way <- 0 until 4) {
+        d.probe.readValid(way).expect(false.B)
+        d.io.resp(way).valid.expect(false.B)
+        d.io.s1_position(way).expect(0)
       }
 
       // Metadata supplies hit and counter even when no physical entry was allocated.
@@ -200,6 +254,6 @@ object L1BtbMetaTrainCheck {
         for (way <- 0 until 4) d.probe.readCtr(way).expect(expectedCounters(slot)(way))
       }
     }
-    println("PASS: L1 BTB metadata training, hit validity, counter forwarding, stage alignment, allocation and 1R1W SRAM ports")
+    println("PASS: L1 BTB metadata training, per-way read validity, concurrent allocation/read, reset, tag-miss positions, counter forwarding, stage alignment, allocation and 1R1W SRAM ports")
   }
 }
