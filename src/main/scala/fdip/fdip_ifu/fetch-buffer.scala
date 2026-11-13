@@ -132,21 +132,29 @@ class FetchBuffer(implicit p: Parameters) extends BoomModule
     Cat(ptr(n-2,0), ptr(n-1))
   }
 
-  // Prefix counts advance the one-hot tail by the number of earlier uops.
+  // PreChecker only removes a suffix of raw_mask. For every surviving lane,
+  // its raw prefix count equals its final prefix count. Compute candidate
+  // slots without waiting for the late correction mask or enqueue valid.
   def rotateTail(k: UInt): UInt =
     (Cat(tail, tail) << k)(2 * numEntries - 1, numEntries)
-  val rank = (0 until fetchWidth).map(i => PopCount(in_mask.take(i)))
+  val raw_mask = io.enq.bits.raw_mask.asBools
+  val rank = (0 until fetchWidth).map { i =>
+    if (i == 0) 0.U else PopCount(raw_mask.take(i))
+  }
   for (i <- 0 until fetchWidth) {
     enq_idxs(i) := rotateTail(rank(i))
   }
+  // Advance only by admitted uops, including zero when enqueue valid is low.
   val enq_idx = rotateTail(PopCount(in_mask))
 
   // Step 3: Write MicroOps into the RAM.
-  for (i <- 0 until fetchWidth) {
-    for (j <- 0 until numEntries) {
-      when (do_enq && in_mask(i) && enq_idxs(i)(j)) {
-        ram(j) := in_uops(i)
-      }
+  for (j <- 0 until numEntries) {
+    // Distinct surviving ranks and numEntries > fetchWidth make this one-hot.
+    val writeSel = VecInit((0 until fetchWidth).map { i =>
+      in_mask(i) && enq_idxs(i)(j)
+    })
+    when (do_enq && writeSel.asUInt.orR) {
+      ram(j) := Mux1H(writeSel, in_uops)
     }
   }
 

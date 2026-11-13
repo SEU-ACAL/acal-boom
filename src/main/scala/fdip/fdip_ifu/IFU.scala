@@ -421,6 +421,7 @@ class BoomIFU(implicit p: Parameters) extends BoomModule()(p)
   f3_fetch_bundle.cfiPosition.bits    := f3_cfiPosition
   f3_fetch_bundle.attribute        := io.toFtq.predecode_infos.bits.br_infos.attribute
   f3_fetch_bundle.ftq_idx         := f3_req.ftq_idx                         
+  f3_fetch_bundle.raw_mask        := f3_decode_mask.asUInt
   f3_fetch_bundle.mask            := f3_final_mask.asUInt                    
   f3_fetch_bundle.br_mask         := f3_br_mask.asUInt                           
   // f3_fetch_bundle.ghist           := //Now we dont need it                             

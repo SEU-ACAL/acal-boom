@@ -260,6 +260,9 @@ class FetchBundle(implicit p: Parameters) extends BoomBundle
   // val ras_top       = UInt(vaddrBitsExtended.W)
 
   val ftq_idx       = UInt((log2Ceil(ftqSz)+1).W)
+  // Decode starts before PreChecker removes a suffix. FB uses these early
+  // bits to compute candidate write positions; mask still controls admission.
+  val raw_mask      = UInt(fetchWidth.W)
   val mask          = UInt(fetchWidth.W) // mark which words are valid instructions
 
   val br_mask       = UInt(fetchWidth.W)
