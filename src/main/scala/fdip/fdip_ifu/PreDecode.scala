@@ -253,25 +253,62 @@ class PreChecker(implicit p: Parameters) extends BoomModule()(p)
     pred_cfi_is_rvc || pred_cfi_is_edge,
     io.req.pred_cfi_idx,
     io.req.pred_cfi_idx-1.U)
+
+  val sameLane = (0 until fetchWidth).map { i =>
+    val edge = if (i == 0) io.req.edge_inst else false.B
+    edge || (decode_mask(i) && rvc_mask(i))
+  }
+  val pred_instOH = (0 until fetchWidth).map { i =>
+    val next = (i + 1) % fetchWidth
+
+    // 预测末半字在 i，且起点就是 i。
+    val fromSame =
+      (io.req.pred_cfi_idx === i.U) && sameLane(i)
+
+    // 预测末半字在 next，且起点应向前移到 i。
+    val fromNext =
+      (io.req.pred_cfi_idx === next.U) && !sameLane(next)
+
+    fromSame || fromNext
+  }
   val jal_idx = PriorityEncoder(jal_mask)
   val ret_idx = PriorityEncoder(ret_mask)
   val has_jal = jal_mask.orR
   val has_ret = ret_mask.orR
 
-  jal_redirect       := io.req.pred_taken && has_jal && (jal_idx < pred_inst_idx) &&
-                          (jal_idx >= PriorityEncoder(decode_mask)) ||
-                          (!io.req.pred_taken) && (jal_mask =/= 0.U)
-  ret_redirect       := io.req.pred_taken && has_ret && (ret_idx < pred_inst_idx) &&
-                          (ret_idx >= PriorityEncoder(decode_mask)) ||
-                          (!io.req.pred_taken) && (ret_mask =/= 0.U)
+  val firstDecodeIdx = PriorityEncoder(decode_mask)
 
-  target_redirect   := io.req.pred_taken &&
-  pred_cfi_valid &&
-  (has_jal && (pred_inst_idx === jal_idx) &&
-  target(jal_idx) =/= pred_target ||
-  br_mask(pred_inst_idx).asBool && (!has_jal || pred_inst_idx < jal_idx) &&
-  target(pred_inst_idx) =/= pred_target
-  ) && ctrl_mask =/= 0.U
+  // 对每个可能的预测起点提前计算比较结果，最后 one-hot 选择。
+  val jalBeforePred = VecInit((0 until fetchWidth).map { i =>
+    pred_instOH(i) && (jal_idx < i.U)
+  }).asUInt.orR
+
+  val retBeforePred = VecInit((0 until fetchWidth).map { i =>
+    pred_instOH(i) && (ret_idx < i.U)
+  }).asUInt.orR
+
+  jal_redirect :=
+    (!io.req.pred_taken && has_jal) ||
+    (io.req.pred_taken && has_jal &&
+      jalBeforePred && (jal_idx >= firstDecodeIdx))
+
+  ret_redirect :=
+    (!io.req.pred_taken && has_ret) ||
+    (io.req.pred_taken && has_ret &&
+      retBeforePred && (ret_idx >= firstDecodeIdx))
+
+  val target_mismatch = VecInit((0 until fetchWidth).map { i =>
+    target(i) =/= pred_target
+  })
+  val target_Fault = VecInit((0 until fetchWidth).map { i =>
+    val pred_is_jal = (jal_idx === i.U) && has_jal && pred_instOH(i)
+    val pred_before_jal = br_mask(i) && (!has_jal || (i.U < jal_idx)) && pred_instOH(i)
+    (pred_is_jal || pred_before_jal) && target_mismatch(i)
+  })
+  target_redirect := io.req.pred_taken &&
+    pred_cfi_valid &&
+    target_Fault.asUInt.orR &&
+    ctrl_mask =/= 0.U
   notCfi_taken_redirect := io.req.pred_taken && pred_cfi_valid &&
     !ctrl_mask(pred_inst_idx).asBool
   isNot_valid_redirect := io.req.pred_taken && !pred_cfi_valid
