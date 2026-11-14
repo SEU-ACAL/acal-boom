@@ -83,8 +83,8 @@ class PrefetchPipe(implicit p: Parameters) extends BoomModule()(p)
   io.tlbReq.bits.prv := io.ptw.prv
 
   // The FDIP ITLB response is combinational for the request in this cycle.
-  // Capture the initial S0 response at s0_fire; a replay response is sampled
-  // in the ItlbResend cycle itself.
+  // Capture both initial and replay responses before comparing metadata or
+  // producing a WayLookup/S2 payload. Only replay control uses the live hit.
   private val s0_tlbHit = s0_fire && !io.tlbResp.miss
   private val s1_tlbHit = s1_itlbResend && io.tlbReq.fire && !io.tlbResp.miss
   private val s1_tlbFinish = s1_tlbDone || s1_tlbHit
@@ -102,23 +102,27 @@ class PrefetchPipe(implicit p: Parameters) extends BoomModule()(p)
   // the next transaction and must not hide the retiring S1's retained result.
   private val s1_metaReplayFire = s1_metaNeedResend && io.metaRead.req.fire
 
-  private val s1_metaPTag = Mux(s1_tlbHit,
-    io.tlbResp.paddr(tagBits + untagBits - 1, untagBits), s1_pTag)
   private val s1_metaHitVec = io.metaRead.resp.map { resp =>
-    resp.valid && (resp.bits.pTag === s1_metaPTag)
+    resp.valid && (resp.bits.pTag === s1_pTag)
   }
   // Source 2: metadata returned directly by the SRAM in this lookup.
   private val s1_sramWaymask = Mux(s1_metaHitVec.reduce(_ || _), VecInit(s1_metaHitVec).asUInt, 0.U)
   // Source 3: metadata retained while S1 waits for a replay or downstream
-  // backpressure. The SRAM response is only a one-cycle pulse.
+  // backpressure. The SRAM response is only a one-cycle pulse. Replay clears
+  // validity at the edge below, without a live TLB-dependent output gate.
   private val s1_metaBaseWaymask = Mux(
     s1_metaRespValid,
     s1_sramWaymask,
-    Mux(s1_metaRegValid && !s1_metaReplayFire, s1_metaRegWaymask, 0.U))
+    Mux(s1_metaRegValid, s1_metaRegWaymask, 0.U))
   // Source 1: refill/MISS response bypass. A refill of the same tag makes its
   // way valid; replacing the way with another tag invalidates the old hit.
-  private val s1_missSetMatch = s1_valid && s1_tlbFinish && io.missResp.valid &&
+  private val s1_refillSetMatch = s1_valid && io.missResp.valid &&
     (io.missResp.bits.vSetIdx === s1_vSetIdx)
+  // The output-side bypass only uses a translation captured at an earlier
+  // edge. Save a replay-hit-cycle refill separately for the metadata response
+  // in the next cycle (or after a blocked metadata resend).
+  private val s1_missSetMatch = s1_tlbDone && s1_refillSetMatch
+  private val s1_captureMiss = s1_tlbFinish && s1_refillSetMatch
   private val s1_missTag = io.missResp.bits.blkPaddr >> idxBits
   private val s1_missWaymask = UIntToOH(io.missResp.bits.way, nWays)
   private val s1_pendingMissValid = s1_metaRespValid && s1_missRegValid && !s1_missSetMatch
@@ -127,11 +131,11 @@ class PrefetchPipe(implicit p: Parameters) extends BoomModule()(p)
   private val s1_metaMissWaymask = Mux(s1_missSetMatch, s1_missWaymask, s1_missRegWaymask)
   private val s1_metaWaymask = Mux(
     s1_metaMissValid,
-    Mux(s1_metaMissTag === s1_metaPTag,
+    Mux(s1_metaMissTag === s1_pTag,
       s1_metaMissWaymask,
       Mux(s1_metaMissWaymask === s1_metaBaseWaymask, 0.U, s1_metaBaseWaymask)),
     s1_metaBaseWaymask)
-  private val s1_metaFinishThisCycle = s1_metaRespValid && s1_tlbFinish
+  private val s1_metaFinishThisCycle = s1_metaRespValid && s1_tlbDone
   private val s1_metaFinish = s1_metaDone || s1_metaFinishThisCycle
 
   assert(PopCount(s1_metaHitVec) <= 1.U, "prefetch S1 metadata has multiple matching ways")
@@ -156,8 +160,8 @@ class PrefetchPipe(implicit p: Parameters) extends BoomModule()(p)
     s1_metaRegValid := false.B
     s1_missRegValid := false.B
   }.otherwise {
-    // A replay starts a fresh base value for this S1 request. A refill
-    // arriving in the same/next cycle can then repopulate the register.
+    // A replay starts a fresh base value for this S1 request. Its same-cycle
+    // refill is saved separately until metadata can use the registered pTag.
     when (s1_metaReplayFire) {
       s1_metaRegValid := false.B
     }
@@ -176,7 +180,7 @@ class PrefetchPipe(implicit p: Parameters) extends BoomModule()(p)
       s1_metaRegWaymask := s1_metaWaymask
       s1_metaRegValid := true.B
     }
-    when (s1_missSetMatch && s1_valid) {
+    when (s1_captureMiss) {
       s1_missRegValid := true.B
       s1_missRegTag := s1_missTag
       s1_missRegWaymask := s1_missWaymask
@@ -192,8 +196,6 @@ class PrefetchPipe(implicit p: Parameters) extends BoomModule()(p)
 
   /* Once meta responds, retain its result for any later WayLookup backpressure. */
   private val s1_waymaskForEnq = Mux(s1_fetchFault, 0.U, s1_metaWaymask)
-  private val s1_pTagForEnq = Mux(s1_tlbHit,
-    io.tlbResp.paddr(tagBits + untagBits - 1, untagBits), s1_pTag)
   // TLB replay finishes in ItlbResend, where WayLookup cannot enqueue. In
   // Idle/EnqWay its result is already registered. Keep completion independent
   // of this cycle's TLB request so s1_fire can safely drive s1_ready.
@@ -210,7 +212,7 @@ class PrefetchPipe(implicit p: Parameters) extends BoomModule()(p)
   io.wayLookupWrite.valid := s1_wayCanEnq && !io.flush
   io.wayLookupWrite.bits.entry.vSetIdx := s1_vSetIdx
   io.wayLookupWrite.bits.entry.waymask := s1_waymaskForEnq
-  io.wayLookupWrite.bits.entry.pTag := s1_pTagForEnq
+  io.wayLookupWrite.bits.entry.pTag := s1_pTag
   io.wayLookupWrite.bits.entry.fetchFault := s1_fetchFault
   io.wayLookupWrite.bits.ftqIdx := 0.U
 
@@ -226,7 +228,7 @@ class PrefetchPipe(implicit p: Parameters) extends BoomModule()(p)
     s2_valid := false.B
   }.elsewhen (s1_fire) {
     s2_valid := true.B
-    s2_tag := s1_pTagForEnq
+    s2_tag := s1_pTag
     s2_idx := s1_vSetIdx
     s2_hit := s1_waymaskForEnq.orR
     s2_skipPrefetch := s1_fetchFault || !s1_prefetchable
