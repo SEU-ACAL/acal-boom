@@ -36,7 +36,27 @@ class MainPipe(implicit p: Parameters) extends ICacheModule{
     val s0_wayMask = s0_wayLookupEntry.waymask
     val s0_vSetIdx = s0_wayLookupEntry.vSetIdx
     val s0_pTag = s0_wayLookupEntry.pTag
-    val s0_startBank = fetchAlign(s0_ftqReq.fetch_pc)(blockOffBits - 1, blockOffBits - bankOffBits)
+    // Fetch the aligned packet containing PC, not an unaligned PC+16B window.
+    val s0_fetchBase = s0_ftqReq.fetch_pc &
+        (~(fetchChunkBytes - 1).U(vaddrBitsExtended.W))
+    val s0_fetchChunk = Wire(UInt(fetchChunkIdxBits.W))
+    if (fetchChunksPerLine == 1) {
+        s0_fetchChunk := 0.U
+    } else {
+        s0_fetchChunk := s0_fetchBase(
+            log2Ceil(blockBytes) - 1, log2Ceil(fetchChunkBytes))
+    }
+
+    val s0_bankMask = Wire(UInt(numBanks.W))
+    if (numBanks == 1) {
+        s0_bankMask := 1.U
+    } else {
+        val firstBank = s0_fetchBase(
+            log2Ceil(blockBytes) - 1, log2Ceil(dataBankBytes))
+        val banksPerFetch = math.max(1, fetchChunkBytes / dataBankBytes)
+        val baseMask = ((BigInt(1) << banksPerFetch) - 1).U(numBanks.W)
+        s0_bankMask := (baseMask << firstBank)(numBanks - 1, 0)
+    }
     val s1_ready = Wire(Bool())
 
     val s0_canIssue = io.mainPipeDataReq.ready &&s1_ready 
@@ -49,13 +69,14 @@ class MainPipe(implicit p: Parameters) extends ICacheModule{
     io.mainPipeDataReq.valid := s0_fire
     io.mainPipeDataReq.bits.vSetIdx := s0_vSetIdx
     io.mainPipeDataReq.bits.way := PriorityEncoder(s0_wayMask)
+    io.mainPipeDataReq.bits.bankMask := s0_bankMask
 
     val s1_wayMask = RegEnable(s0_wayMask,s0_fire)
     val s1_vSetIdx = RegEnable(s0_vSetIdx,s0_fire)
     val s1_pTag = RegEnable(s0_pTag,s0_fire)
     val s1_fetchFault = RegEnable(s0_wayLookupEntry.fetchFault, s0_fire)
     val s1_valid = RegInit(false.B)
-    val s1_startBank = RegEnable(s0_startBank,s0_fire)
+    val s1_fetchChunk = RegEnable(s0_fetchChunk, s0_fire)
     val s1_sramValid = RegNext(s0_fire)
     when(io.flush){
         s1_valid := false.B
@@ -111,7 +132,7 @@ class MainPipe(implicit p: Parameters) extends ICacheModule{
 
     io.toIFU.valid := s1_valid && s1_fetchFinish
     io.toIFU.bits.data := Mux(s1_fetchFault, 0.U, s1_finalData.data)
-    io.toIFU.bits.startBank := s1_startBank
+    io.toIFU.bits.fetchChunk := s1_fetchChunk
 
     s1_fire := s1_valid && s1_fetchFinish && io.toIFU.ready
     dontTouch(s1_fire)

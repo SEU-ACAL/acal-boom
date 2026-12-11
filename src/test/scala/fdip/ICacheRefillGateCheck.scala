@@ -1,6 +1,7 @@
 package boom.fdip.ifu
 
 import chisel3._
+import chisel3.util.log2Ceil
 import chisel3.reflect.DataMirror
 import chisel3.simulator.EphemeralSimulator._
 import org.chipsalliance.cde.config.Parameters
@@ -14,8 +15,8 @@ import boom.fdip.common.{BoomCoreParams, BoomTileParams}
 object ICacheRefillGateCheck {
   private val cacheParams = ICacheParams(nSets = 64, nWays = 2,
     fetchBytes = 16, blockBytes = 64)
-  private val parameters = Parameters.empty.alterPartial {
-    case TileKey => BoomTileParams(core = BoomCoreParams(fetchWidth = 8),
+  private def parameters(banks: Int) = Parameters.empty.alterPartial {
+    case TileKey => BoomTileParams(core = BoomCoreParams(fetchWidth = 8, numICacheBanks = banks),
       icache = Some(cacheParams))
   }
 
@@ -29,11 +30,21 @@ object ICacheRefillGateCheck {
       val refill_write = Bool()
       val way_enq = Bool()
       val way_mask = UInt(outer.icacheParams.nWays.W)
+      val data_read_fire = Bool()
+      val data_bank_mask = UInt(numBanks.W)
+      val data_way = UInt(nWaysBits.W)
+      val read_enables = UInt((nWays * numBanks).W)
+      val write_enables = UInt((nWays * numBanks).W)
     }))
     probe.miss_pending := missUnit.io.refill_busy
     probe.refill_write := refillWrite
     probe.way_enq := wayLookup.io.write.fire
     probe.way_mask := wayLookup.io.write.bits.entry.waymask
+    probe.data_read_fire := dataReadFire
+    probe.data_bank_mask := dataReq.bits.bankMask
+    probe.data_way := dataReq.bits.way
+    probe.read_enables := VecInit(dataArrays.flatten.map(_.io.r.req.fire)).asUInt
+    probe.write_enables := VecInit(dataArrays.flatten.map(_.io.w.wen)).asUInt
   }
 
   private class TestEnv(implicit p: Parameters) extends LazyModule {
@@ -52,6 +63,7 @@ object ICacheRefillGateCheck {
   private class TestEnvModule(outer: TestEnv) extends LazyModuleImp(outer) {
       val dut = outer.cache.module
       val tl = outer.manager.in.head._1
+      private val dataBanks = p(TileKey).core.asInstanceOf[BoomCoreParams].numICacheBanks
       val io = IO(new Bundle {
         val lookup_valid = Input(Bool())
         val lookup_pc = Input(UInt(32.W))
@@ -79,6 +91,11 @@ object ICacheRefillGateCheck {
         val refill_write = Output(Bool())
         val way_enq = Output(Bool())
         val way_mask = Output(UInt(cacheParams.nWays.W))
+        val data_read_fire = Output(Bool())
+        val data_bank_mask = Output(UInt(dataBanks.W))
+        val data_way = Output(UInt(log2Ceil(cacheParams.nWays).W))
+        val read_enables = Output(UInt((cacheParams.nWays * dataBanks).W))
+        val write_enables = Output(UInt((cacheParams.nWays * dataBanks).W))
       })
 
       dut.io.prefetch_req.valid := io.lookup_valid
@@ -126,6 +143,11 @@ object ICacheRefillGateCheck {
       io.refill_write := dut.probe.refill_write
       io.way_enq := dut.probe.way_enq
       io.way_mask := dut.probe.way_mask
+      io.data_read_fire := dut.probe.data_read_fire
+      io.data_bank_mask := dut.probe.data_bank_mask
+      io.data_way := dut.probe.data_way
+      io.read_enables := dut.probe.read_enables
+      io.write_enables := dut.probe.write_enables
   }
 
   private def zeroInputs(data: Data): Unit = data match {
@@ -135,9 +157,44 @@ object ICacheRefillGateCheck {
     case _ => ()
   }
 
-  def main(args: Array[String]): Unit = simulate(LazyModule(new TestEnv()(parameters)).module) { d =>
+  def main(args: Array[String]): Unit = {
+    val bankCounts = if (args.isEmpty) Seq(1, 2, 4, 8) else args.map(_.toInt).toSeq
+    bankCounts.foreach(checkBanks)
+  }
+
+  private def checkBanks(banks: Int): Unit = simulate(LazyModule(new TestEnv()(parameters(banks))).module) { d =>
+    val masks = banks match {
+      case 1 => Seq(1, 1, 1, 1)
+      case 2 => Seq(1, 1, 2, 2)
+      case 4 => Seq(1, 2, 4, 8)
+      case 8 => Seq(3, 12, 48, 192)
+    }
+    var checkedReads = 0
+    var checkedRefills = 0
+    def expectedPacket(word: BigInt, offset: Int): BigInt = {
+      val beat = (offset / 16) * 2
+      (word ^ beat) | ((word ^ (beat + 1)) << 64)
+    }
     val acquisitions = scala.collection.mutable.ArrayBuffer.empty[(BigInt, BigInt)]
     def tick(): Unit = {
+      if (d.io.data_read_fire.peek().litToBoolean) {
+        val offset = (d.io.fetch_pc.peek().litValue & 63).toInt
+        val mask = BigInt(masks(offset / 16))
+        val way = d.io.data_way.peek().litValue.toInt
+        d.io.data_bank_mask.expect(mask)
+        d.io.read_enables.expect(mask << (way * banks))
+        checkedReads += 1
+      } else {
+        d.io.read_enables.expect(0)
+      }
+      if (d.io.refill_write.peek().litToBoolean) {
+        val writes = d.io.write_enables.peek().litValue
+        val oneWay = (BigInt(1) << banks) - 1
+        assert((0 until cacheParams.nWays).exists(way => writes == (oneWay << (way * banks))),
+          s"refill must write all banks of exactly one way: banks=$banks writes=$writes")
+        d.io.read_enables.expect(0)
+        checkedRefills += 1
+      }
       if (d.io.acquire_valid.peek().litToBoolean && d.io.acquire_ready.peek().litToBoolean) {
         acquisitions += ((d.io.acquire_address.peek().litValue, d.io.acquire_source.peek().litValue))
       }
@@ -163,6 +220,7 @@ object ICacheRefillGateCheck {
       d.io.grant_source.poke(source); d.io.grant_data.poke(word)
       d.io.grant_valid.poke(true)
       for (beat <- 0 until 8) {
+        d.io.grant_data.poke(word ^ beat)
         d.io.grant_ready.expect(true.B)
         d.io.refill_write.expect(false.B)
         if (beat == 7 && concurrentLookup) {
@@ -176,9 +234,9 @@ object ICacheRefillGateCheck {
       d.io.lookup_ready.expect(false.B)
       d.io.fetch_ready.expect(false.B)
     }
-    def expectResponse(word: BigInt): Unit = {
+    def expectResponse(word: BigInt, offset: Int = 0): Unit = {
       waitUntil(d.io.response_valid.peek().litToBoolean, "cached fetch did not return data")
-      d.io.response_data.expect((word << 64) | word)
+      d.io.response_data.expect(expectedPacket(word, offset))
     }
 
     zeroInputs(d.io)
@@ -232,6 +290,51 @@ object ICacheRefillGateCheck {
     fetch(a); expectResponse(wordA); tick()
     assert(acquisitions.size == 3, "cache hits unexpectedly allocated another miss")
 
+    // Distinct 64-bit beats expose wrong bank selection and reversed concatenation.
+    // Cover every halfword PC, including PC+8 and the last chunk in a cache line.
+    for ((pc, word) <- Seq((a, wordA), (b, wordB), (c, wordC)); offset <- 0 until 64 by 2) {
+      lookup(pc + offset)
+      fetch(pc + offset)
+      expectResponse(word, offset)
+      tick()
+    }
+
+    // One accepted fetch per cycle; each response must retain its own selector.
+    val stream = Seq(0, 48, 16, 32, 8, 62, 24, 40)
+    stream.foreach(offset => lookup(a + offset))
+    for ((offset, index) <- stream.zipWithIndex) {
+      if (index > 0) expectResponse(wordA, stream(index - 1))
+      fetch(a + offset)
+    }
+    expectResponse(wordA, stream.last); tick()
+
+    // Backpressure keeps data and its chunk paired even when request PC changes.
+    lookup(c + 48)
+    d.io.ifu_ready.poke(false)
+    fetch(c + 48)
+    expectResponse(wordC, 48)
+    for (offset <- Seq(0, 16, 32)) {
+      d.io.fetch_pc.poke(a + offset)
+      expectResponse(wordC, 48)
+      tick()
+    }
+    d.io.ifu_ready.poke(true)
+    expectResponse(wordC, 48); tick()
+    assert(acquisitions.size == 3, "chunk selection caused an unexpected miss")
+
+    // Flush a held SRAM response before accepting another packet.
+    lookup(a + 16)
+    d.io.ifu_ready.poke(false)
+    fetch(a + 16)
+    expectResponse(wordA, 16)
+    d.io.flush.poke(true)
+    d.io.response_valid.expect(false.B)
+    tick()
+    d.io.flush.poke(false); d.io.ifu_ready.poke(true)
+    d.io.response_valid.expect(false.B)
+    lookup(a + 32); fetch(a + 32); expectResponse(wordA, 32); tick()
+
+
     d.io.lookup_valid.poke(true); d.io.fetch_valid.poke(true)
     d.io.flush.poke(true); d.io.invalidate.poke(true)
     d.io.lookup_ready.expect(false.B); d.io.fetch_ready.expect(false.B)
@@ -270,11 +373,13 @@ object ICacheRefillGateCheck {
     lookup(demandOnly)
     for (_ <- 0 until 8) { tick() }
     assert(acquisitions.size == 4, "non-prefetchable lookup issued a speculative Get")
-    fetch(demandOnly)
+    fetch(demandOnly + 48)
     waitUntil(acquisitions.size == 5, "non-prefetchable demand request was dropped")
     assert(acquisitions.last._2 < 4, "non-prefetchable request used a prefetch MSHR")
     refill(demandOnly, wordA)
-    expectResponse(wordA); tick()
+    expectResponse(wordA, 48); tick()
+    assert(checkedReads >= 100 && checkedRefills == 5)
+    println(s"PASS: banks=$banks selective_reads=$checkedReads full_line_refills=$checkedRefills, all chunks/halfword PCs, consecutive reads, held/flush responses")
     println("PASS: concurrent misses, demand overlap, write-cycle gating, refill bypass, queued-entry updates, retained data, invalidate, fetch faults, TLB replay and non-prefetchable demand")
   }
 }

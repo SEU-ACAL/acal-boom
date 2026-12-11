@@ -56,6 +56,7 @@ case class BoomCoreParams(
   numRXQEntries: Int = 4,
   numRCQEntries: Int = 8,
   numDCacheBanks: Int = 1,
+  numICacheBanks: Int = 4,
   nPMPs: Int = 8,
   enableICacheDelay: Boolean = false,
 

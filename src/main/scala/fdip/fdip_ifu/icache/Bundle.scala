@@ -79,13 +79,14 @@ class MSHRMissResp(implicit p: Parameters) extends ICacheBundle{
 class MainPipeDataReq(implicit p: Parameters) extends ICacheBundle{
   val vSetIdx:  UInt = UInt((log2Up(nSets)).W)
   val way:  UInt = UInt(log2Ceil(nWays).W)
+  val bankMask: UInt = UInt(numBanks.W)
 }
 class MainPipeDataResp(implicit p: Parameters) extends ICacheBundle{
   val data:     UInt = UInt((cacheBlockBytes*8).W)
 }
 class MainPipeToIFU(implicit p: Parameters) extends ICacheBundle{
   val data:     UInt = UInt((cacheBlockBytes*8).W)
-  val startBank: UInt = UInt(bankOffBits.W)
+  val fetchChunk: UInt = UInt(fetchChunkIdxBits.W)
 }
 class ICacheMetaWriteBundle(implicit p: Parameters) extends ICacheBundle {
     val virIdx      = UInt((log2Up(nSets)).W)

@@ -179,24 +179,34 @@ class ICacheLazyModule(outer: ICache) extends LazyModuleImp(outer)
   // responses update existing entries through the dedicated update port.
   prefetchPipe.io.wayLookupWrite <> wayLookup.io.write
 
+  val dataReq = mainPipe.io.mainPipeDataReq
+  // Preserve global refill-write priority. Readiness does not depend on valid.
+  dataReq.ready := dataArrays.flatMap(_.map(_.io.r.req.ready)).reduce(_ && _)
+  val dataReadFire = dataReq.fire
+
   for (way <- 0 until nWays) {
     for (bank <- 0 until numBanks) {
       val array = dataArrays(way)(bank)
+      // A refill supplies a full line: write every bank in the selected way.
       array.io.w.wen := refillWrite && missResp.bits.way === way.U
       array.io.w.waddr := missResp.bits.vSetIdx
-      array.io.w.wdata := missResp.bits.data((bank + 1) * bankBits - 1, bank * bankBits)
-      array.io.r.req.valid := mainPipe.io.mainPipeDataReq.valid &&
-        mainPipe.io.mainPipeDataReq.bits.way === way.U
-      array.io.r.req.bits.raddr := mainPipe.io.mainPipeDataReq.bits.vSetIdx
+      array.io.w.wdata := missResp.bits.data(
+        (bank + 1) * bankBits - 1, bank * bankBits)
+      // Demand reads activate only the banks covered by the fetch packet.
+      array.io.r.req.valid := dataReadFire &&
+        dataReq.bits.way === way.U && dataReq.bits.bankMask(bank)
+      array.io.r.req.bits.raddr := dataReq.bits.vSetIdx
     }
   }
-  val dataReadFire = mainPipe.io.mainPipeDataReq.fire
-  //read en
-  mainPipe.io.mainPipeDataReq.ready := dataArrays.map(_.map(_.io.r.req.ready).reduce(_ && _)).reduce(_ && _)
+
+  val readWay = RegEnable(dataReq.bits.way, dataReadFire)
+  val readBankMask = RegEnable(dataReq.bits.bankMask, dataReadFire)
   val mainData = Wire(Vec(numBanks, UInt(bankBits.W)))
   for (bank <- 0 until numBanks) {
-    mainData(bank) := Mux1H((0 until nWays).map(way =>
-      (RegNext(mainPipe.io.mainPipeDataReq.bits.way) === way.U) -> dataArrays(way)(bank).io.r.resp.rdata))
+    val bankData = Mux1H((0 until nWays).map { way =>
+      (readWay === way.U) -> dataArrays(way)(bank).io.r.resp.rdata
+    })
+    mainData(bank) := Mux(readBankMask(bank), bankData, 0.U(bankBits.W))
   }
   mainPipe.io.mainPipeDataResp.valid := RegNext(dataReadFire, false.B)
   mainPipe.io.mainPipeDataResp.bits.data := Cat(mainData.reverse)
@@ -242,16 +252,17 @@ class ICacheLazyModule(outer: ICache) extends LazyModuleImp(outer)
   missUnit.io.prefetch_req.bits := prefetchPipe.io.missReq.bits
   prefetchPipe.io.missReq.ready := missUnit.io.prefetch_req.ready
 
-  //TODO: fix this startbank
-
-  val mainBlockData = mainPipe.io.toIFU.bits.data.asTypeOf(Vec(numBanks, UInt(bankBits.W)))
-  val mainStartBank = mainPipe.io.toIFU.bits.startBank
-  val mainFetchData = Wire(Vec(fetchBankNum, UInt(bankBits.W)))
-  for (i <- 0 until fetchBankNum) {
-    mainFetchData(i) := mainBlockData((mainStartBank + i.U) % numBanks.U)
+  // SRAM-hit responses have only selected banks populated; refill responses
+  // contain the full line. The requested fetch chunk is valid in both cases.
+  val lineChunks = mainPipe.io.toIFU.bits.data.asTypeOf(
+    Vec(fetchChunksPerLine, UInt(fetchChunkBits.W)))
+  val fetchData = if (fetchChunksPerLine == 1) {
+    lineChunks(0)
+  } else {
+    lineChunks(mainPipe.io.toIFU.bits.fetchChunk)
   }
   io.resp.valid := mainPipe.io.toIFU.valid && !io.flush
-  io.resp.bits.data := Cat(mainFetchData.reverse)
+  io.resp.bits.data := fetchData
   io.resp.bits.replay := false.B
   io.resp.bits.ae := false.B
   tl_out.a <> missUnit.io.acquire

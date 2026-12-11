@@ -23,6 +23,17 @@ import boom.fdip.ifu._
 // BOOM Config Fragments
 // ---------------------
 
+/** Configure physical ICache data banks without changing cache associativity. */
+class WithFDIPICacheBanks(banks: Int) extends Config((site, here, up) => {
+  case TilesLocated(InSubsystem) =>
+    require(Set(1, 2, 4, 8).contains(banks))
+    up(TilesLocated(InSubsystem), site) map {
+      case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(
+        core = tp.tileParams.core.copy(numICacheBanks = banks)))
+      case other => other
+    }
+})
+
 /** Enable incremental PHR folding without changing TAGE geometry or hashing. */
 class WithFDIPFoldedHistory extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
